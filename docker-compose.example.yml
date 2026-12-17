@@ -1,0 +1,108 @@
+# Example: gateway + two isolated anytype-cli instances + per-user space-helpers.
+# Copy to docker-compose.yml and replace every REPLACE_ME / image tag.
+# The gateway does NOT mount /var/run/docker.sock.
+#
+# Cloudflare Tunnel (on the host or a sidecar) should point at
+# http://gateway:8080 — do not publish space-helper or anytype-cli ports
+# to the public internet.
+
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      GATEWAY_CONFIG_PATH: /app/config.json
+    volumes:
+      - ./config.json:/app/config.json:ro
+      - gateway-data:/data
+    depends_on:
+      - space-helper-alessandro
+      - space-helper-valentina
+    networks:
+      - mcp
+
+  # Replace image with your anytype-cli / headless Anytype build.
+  anytype-alessandro:
+    image: anytype-cli:local
+    restart: unless-stopped
+    command: ["anytype", "serve"]
+    ports:
+      - "31012:31012"
+    volumes:
+      - alessandro-data:/data
+    networks:
+      - mcp
+    expose:
+      - "31012"
+
+  anytype-valentina:
+    image: anytype-cli:local
+    restart: unless-stopped
+    command: ["anytype", "serve"]
+    ports:
+      - "31013:31013"
+    volumes:
+      - valentina-data:/data
+    networks:
+      - mcp
+    expose:
+      - "31013"
+
+  # Internal-only helpers. Do not publish these ports; do not attach docker.sock.
+  space-helper-alessandro:
+    build:
+      context: ./space-helper
+      args:
+        BASE_IMAGE: anytype-cli:local
+    restart: unless-stopped
+    environment:
+      SPACE_HELPER_TOKEN: "REPLACE_ME_ALESSANDRO_HELPER_TOKEN"
+      ANYTYPE_BIN: anytype
+      HOST: 0.0.0.0
+      PORT: "8787"
+    volumes:
+      - alessandro-data:/data
+    depends_on:
+      - anytype-alessandro
+    networks:
+      - mcp
+    expose:
+      - "8787"
+
+  space-helper-valentina:
+    build:
+      context: ./space-helper
+      args:
+        BASE_IMAGE: anytype-cli:local
+    restart: unless-stopped
+    environment:
+      SPACE_HELPER_TOKEN: "REPLACE_ME_VALENTINA_HELPER_TOKEN"
+      ANYTYPE_BIN: anytype
+      HOST: 0.0.0.0
+      PORT: "8787"
+    volumes:
+      - valentina-data:/data
+    depends_on:
+      - anytype-valentina
+    networks:
+      - mcp
+    expose:
+      - "8787"
+
+  # Optional: Cloudflare tunnel sidecar
+  # cloudflared:
+  #   image: cloudflare/cloudflared:latest
+  #   command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+  #   depends_on: [gateway]
+  #   networks: [mcp]
+
+volumes:
+  gateway-data:
+  alessandro-data:
+  valentina-data:
+
+networks:
+  mcp:
+    driver: bridge

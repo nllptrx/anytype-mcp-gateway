@@ -1,0 +1,49 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 8080
+  },
+  "publicBaseUrl": "https://mcp.example.com",
+  "allowedOrigins": [
+    "https://mcp.example.com"
+  ],
+  "dataDir": "/data",
+  "auditLogPath": "/data/audit.jsonl",
+  "accessTokenTtlSeconds": 3600,
+  "refreshTokenTtlSeconds": 2592000,
+  "trustProxy": true,
+  "admin": {
+    "username": "admin",
+    "passwordHash": "REPLACE_WITH_OUTPUT_OF_npm_run_hash-password"
+  },
+  "users": {
+    "alessandro": {
+      "displayName": "Alessandro",
+      "passwordHash": "REPLACE_WITH_OUTPUT_OF_npm_run_hash-password",
+      "apiTokenHashes": [],
+      "backend": {
+        "type": "http",
+        "url": "http://anytype-mcp-alessandro:3001/mcp"
+      },
+      "spaceControl": {
+        "url": "http://space-helper-alessandro:8787",
+        "token": "REPLACE_ME_ALESSANDRO_HELPER_TOKEN"
+      }
+    },
+    "valentina": {
+      "displayName": "Valentina",
+      "passwordHash": "REPLACE_WITH_OUTPUT_OF_npm_run_hash-password",
+      "backend": {
+        "type": "stdio",
+        "command": "npx",
+        "args": ["-y", "@anyproto/anytype-mcp"],
+        "env": {
+          "ANYTYPE_API_BASE_URL": "http://anytype-valentina:31013",
+          "OPENAPI_MCP_HEADERS": "{\"Authorization\":\"Bearer REPLACE_ME_VALENTINA_ANYTYPE_API_KEY\"}"
+        }
+      },
+      "spaceControlUrl": "http://space-helper-valentina:8787",
+      "spaceControlToken": "REPLACE_ME_VALENTINA_HELPER_TOKEN"
+    }
+  }
+}
