@@ -1,0 +1,30 @@
+{
+  "name": "anytype-mcp-gateway",
+  "version": "1.0.0",
+  "description": "Self-hosted multi-user MCP Streamable HTTP gateway with per-user routing to isolated Anytype backends.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node --experimental-sqlite dist/index.js",
+    "dev": "node --experimental-sqlite --import tsx src/index.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --experimental-sqlite --import tsx --test --test-timeout=30000 test/*.test.ts",
+    "hash-password": "node --import tsx src/cli/hash-password.ts"
+  },
+  "keywords": [
+    "mcp",
+    "anytype",
+    "gateway",
+    "oauth",
+    "streamable-http"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

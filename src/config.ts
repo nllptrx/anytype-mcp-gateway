@@ -1,0 +1,233 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { isObject, originFromUrl } from "./util.js";
+import type { AppConfig, UserBackendConfig, UserConfig } from "./types.js";
+
+const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
+
+export function defaultConfigPath(): string {
+  return process.env["GATEWAY_CONFIG_PATH"] ?? "./config.json";
+}
+
+export function loadConfig(path = defaultConfigPath()): AppConfig {
+  const abs = resolve(path);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(abs, "utf8"));
+  } catch (err) {
+    throw new Error(`Failed to read config at ${abs}: ${(err as Error).message}`);
+  }
+  return parseConfig(raw);
+}
+
+export function parseConfig(raw: unknown): AppConfig {
+  if (!isObject(raw)) {
+    throw new Error("Config must be a JSON object");
+  }
+  const listenRaw = isObject(raw["listen"]) ? raw["listen"] : {};
+  const host =
+    typeof listenRaw["host"] === "string" ? listenRaw["host"] : "0.0.0.0";
+  const port = Number(listenRaw["port"] ?? 8080);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error("listen.port must be an integer 0-65535");
+  }
+
+  const publicBaseUrl =
+    typeof raw["publicBaseUrl"] === "string"
+      ? raw["publicBaseUrl"].replace(/\/+$/, "")
+      : "http://127.0.0.1:8080";
+  if (!originFromUrl(publicBaseUrl)) {
+    throw new Error("publicBaseUrl must be an absolute URL");
+  }
+
+  const allowedOrigins = Array.isArray(raw["allowedOrigins"])
+    ? raw["allowedOrigins"].filter((item): item is string => typeof item === "string")
+    : [publicBaseUrl];
+
+  const usersRaw = raw["users"];
+  if (!isObject(usersRaw) || Object.keys(usersRaw).length === 0) {
+    throw new Error("config.users must be a non-empty object");
+  }
+  const users: Record<string, UserConfig> = {};
+  for (const [id, value] of Object.entries(usersRaw)) {
+    users[id] = parseUser(id, value);
+  }
+
+  const adminRaw = raw["admin"];
+  if (!isObject(adminRaw)) {
+    throw new Error("config.admin is required");
+  }
+  const adminUsername =
+    typeof adminRaw["username"] === "string" ? adminRaw["username"] : "";
+  const adminHash =
+    typeof adminRaw["passwordHash"] === "string" ? adminRaw["passwordHash"] : "";
+  if (!adminUsername || !adminHash) {
+    throw new Error("config.admin.username and passwordHash are required");
+  }
+  if (users[adminUsername]) {
+    throw new Error(
+      "config.admin.username must be distinct from regular MCP user ids",
+    );
+  }
+
+  const oauthRaw = isObject(raw["oauth"]) ? raw["oauth"] : {};
+  const versions = Array.isArray(raw["mcpProtocolVersions"])
+    ? raw["mcpProtocolVersions"].filter((v): v is string => typeof v === "string")
+    : DEFAULT_PROTOCOL_VERSIONS;
+
+  return {
+    listen: { host, port },
+    publicBaseUrl,
+    allowedOrigins,
+    dataDir: typeof raw["dataDir"] === "string" ? raw["dataDir"] : "./data",
+    auditLogPath:
+      typeof raw["auditLogPath"] === "string"
+        ? raw["auditLogPath"]
+        : "",
+    accessTokenTtlSeconds: intOr(raw["accessTokenTtlSeconds"], 3600),
+    refreshTokenTtlSeconds: intOr(raw["refreshTokenTtlSeconds"], 60 * 60 * 24 * 30),
+    mcpSessionTtlSeconds: intOr(raw["mcpSessionTtlSeconds"], 60 * 60 * 24),
+    adminSessionTtlSeconds: intOr(raw["adminSessionTtlSeconds"], 60 * 60 * 8),
+    mcpProtocolVersions: versions.length > 0 ? versions : DEFAULT_PROTOCOL_VERSIONS,
+    defaultMcpProtocolVersion:
+      typeof raw["defaultMcpProtocolVersion"] === "string"
+        ? raw["defaultMcpProtocolVersion"]
+        : "2025-03-26",
+    maxJsonBodyBytes: intOr(raw["maxJsonBodyBytes"], 1_000_000),
+    maxUploadBytes: intOr(raw["maxUploadBytes"], 512_000),
+    trustProxy: raw["trustProxy"] !== false,
+    oauth: {
+      allowUnregisteredLoopbackClients: oauthRaw["allowUnregisteredLoopbackClients"] !== false,
+      authorizationCodeTtlSeconds: intOr(
+        oauthRaw["authorizationCodeTtlSeconds"],
+        120,
+      ),
+    },
+    admin: { username: adminUsername, passwordHash: adminHash },
+    users,
+  };
+}
+
+function intOr(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function parseUser(id: string, value: unknown): UserConfig {
+  if (!isObject(value)) {
+    throw new Error(`users.${id} must be an object`);
+  }
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(id)) {
+    throw new Error(`invalid user id "${id}"`);
+  }
+  const passwordHash =
+    typeof value["passwordHash"] === "string" ? value["passwordHash"] : "";
+  if (!passwordHash) {
+    throw new Error(`users.${id}.passwordHash is required`);
+  }
+  const apiTokenHashes = Array.isArray(value["apiTokenHashes"])
+    ? value["apiTokenHashes"].filter((h): h is string => typeof h === "string")
+    : [];
+  return {
+    passwordHash,
+    apiTokenHashes,
+    displayName: typeof value["displayName"] === "string" ? value["displayName"] : id,
+    backend: parseBackend(id, value["backend"]),
+    spaceControl: parseSpaceControl(id, value),
+  };
+}
+
+function parseSpaceControl(
+  id: string,
+  value: Record<string, unknown>,
+): UserConfig["spaceControl"] {
+  const nested = isObject(value["spaceControl"]) ? value["spaceControl"] : null;
+  const url =
+    (nested && typeof nested["url"] === "string" ? nested["url"] : undefined) ??
+    (typeof value["spaceControlUrl"] === "string" ? value["spaceControlUrl"] : undefined);
+  const token =
+    (nested && typeof nested["token"] === "string" ? nested["token"] : undefined) ??
+    (typeof value["spaceControlToken"] === "string"
+      ? value["spaceControlToken"]
+      : undefined);
+  if (!url && !token) {
+    return undefined;
+  }
+  if (!url || !token) {
+    throw new Error(
+      `users.${id}.spaceControl requires both url (or spaceControlUrl) and token (or spaceControlToken)`,
+    );
+  }
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("not http(s)");
+    }
+  } catch {
+    throw new Error(`users.${id}.spaceControl.url must be an absolute http(s) URL`);
+  }
+  return { url: url.replace(/\/+$/, ""), token };
+}
+
+function parseBackend(id: string, value: unknown): UserBackendConfig {
+  if (!isObject(value)) {
+    throw new Error(`users.${id}.backend is required`);
+  }
+  const type = value["type"];
+  const anytypeApiBaseUrl =
+    typeof value["anytypeApiBaseUrl"] === "string"
+      ? value["anytypeApiBaseUrl"]
+      : undefined;
+  const anytypeApiKey =
+    typeof value["anytypeApiKey"] === "string" ? value["anytypeApiKey"] : undefined;
+  if (type === "http") {
+    const url = typeof value["url"] === "string" ? value["url"] : "";
+    if (!url) {
+      throw new Error(`users.${id}.backend.url is required for type=http`);
+    }
+    return {
+      type: "http",
+      url,
+      authorization:
+        typeof value["authorization"] === "string"
+          ? value["authorization"]
+          : undefined,
+      anytypeApiBaseUrl,
+      anytypeApiKey,
+    };
+  }
+  if (type === "stdio") {
+    const command = typeof value["command"] === "string" ? value["command"] : "";
+    if (!command) {
+      throw new Error(`users.${id}.backend.command is required for type=stdio`);
+    }
+    const env = isObject(value["env"])
+      ? Object.fromEntries(
+          Object.entries(value["env"]).filter(
+            (entry): entry is [string, string] => typeof entry[1] === "string",
+          ),
+        )
+      : undefined;
+    const args = Array.isArray(value["args"])
+      ? value["args"].filter((a): a is string => typeof a === "string")
+      : [];
+    return {
+      type: "stdio",
+      command,
+      args,
+      env,
+      cwd: typeof value["cwd"] === "string" ? value["cwd"] : undefined,
+      anytypeApiBaseUrl,
+      anytypeApiKey,
+    };
+  }
+  throw new Error(`users.${id}.backend.type must be "http" or "stdio"`);
+}
+
+export function resourceUrl(config: AppConfig): string {
+  return `${config.publicBaseUrl}/mcp`;
+}
+
+export function issuerUrl(config: AppConfig): string {
+  return config.publicBaseUrl;
+}

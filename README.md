@@ -1,2 +1,197 @@
-# anytype-mcp-gateway
-Multi-user MCP (Model Context Protocol) Streamable HTTP gateway with session-based Bearer token login and per-user routing to isolated anytype-cli / anytype-mcp instances.
+<p align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="MCP Gateway mark">
+</p>
+
+# Anytype MCP Gateway
+
+Self-hosted **multi-user MCP (Model Context Protocol) Streamable HTTP gateway** for isolated Anytype backends.
+
+One public endpoint (`/mcp`) sits behind Cloudflare Tunnel. Each person (for example Alessandro and Valentina) signs in, receives a session-bound Bearer token, and is routed only to **their** `anytype-cli` / `anytype-mcp` instance (ports `31012` / `31013` in the example compose file).
+
+This is a Docker/Linux home-server project. It is not a hosted web app.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Client["MCP client / browser"] -->|HTTPS + Bearer| Tunnel["Cloudflare Tunnel"]
+  Tunnel --> GW["MCP Gateway :8080"]
+  GW -->|auth + session| Data["SQLite + audit.jsonl\n/data"]
+  GW -->|user A| MCPA["anytype-mcp Alessandro"]
+  GW -->|user B| MCPB["anytype-mcp Valentina"]
+  MCPA --> APIA["anytype-cli :31012"]
+  MCPB --> APIB["anytype-cli :31013"]
+  GW -->|spaceControl HTTP| HA["space-helper A :8787\ninternal only"]
+  GW -->|spaceControl HTTP| HB["space-helper B :8787\ninternal only"]
+  HA -->|execFile anytype| APIA
+  HB -->|execFile anytype| APIB
+```
+
+The gateway **never** mounts `/var/run/docker.sock` and never shells out to `anytype`. Space join/leave is delegated to a tiny per-user helper on the private Docker network.
+
+## MCP spec compliance
+
+Implements [Streamable HTTP](https://modelcontextprotocol.io/specification/latest/basic/transports) and [Authorization](https://modelcontextprotocol.io/specification/latest/basic/authorization):
+
+| Piece | Behaviour |
+| --- | --- |
+| `POST /mcp` | JSON-RPC 2.0 requests/notifications. Responds `application/json` or `text/event-stream`. |
+| `GET /mcp` | SSE stream (or `405` if `Accept` has no `text/event-stream`). |
+| `DELETE /mcp` | Explicit MCP session termination. |
+| `Mcp-Session-Id` | Cryptographic id bound to the authenticated user. Cross-user use → `403`. |
+| `MCP-Protocol-Version` | Negotiated / validated (`2025-11-25`, `2025-03-26`, `2024-11-05`). Missing header defaults to `2025-03-26`. |
+| `Origin` | Present + not allowed → `403` (DNS-rebinding protection). |
+| Bearer | `Authorization: Bearer` required on `/mcp`. Missing/invalid/expired → `401` + `WWW-Authenticate: Bearer resource_metadata="..."`. |
+| RFC 9728 | `GET /.well-known/oauth-protected-resource` |
+| RFC 8414 | `GET /.well-known/oauth-authorization-server` |
+| OAuth 2.1 | Authorization Code + PKCE S256 (`/authorize`, `/token` with `authorization_code` and `refresh_token`). Optional DCR at `POST /register`. |
+
+Backends:
+
+- `type: "http"` — reverse-proxy Streamable HTTP to an upstream `/mcp` (optional upstream `authorization`).
+- `type: "stdio"` — spawn a per-session command (for example `@anyproto/anytype-mcp`) and bridge newline-delimited JSON-RPC.
+
+## Quickstart
+
+```bash
+cp config.example.json config.json
+npm install
+npm run hash-password -- 'choose-a-strong-password'
+# paste the scrypt$... hash into config.json (admin + each user)
+
+npm run hash-password -- --token
+# optional static API token for headless MCP clients (users.<id>.apiTokenHashes)
+
+mkdir -p data
+export GATEWAY_CONFIG_PATH=./config.json
+npm run dev
+```
+
+- Health: `GET /health` → `{ "status": "ok" }`
+- Login UI: `GET /login`
+- Admin UI: `GET /admin/login` (separate credentials)
+- MCP: `POST https://your-host/mcp` with `Authorization: Bearer <access_token>`
+
+Docker:
+
+```bash
+cp config.example.json config.json   # fill hashes + helper tokens
+cp docker-compose.example.yml docker-compose.yml
+docker compose build
+docker compose up -d
+```
+
+Set `dataDir` / `auditLogPath` to `/data` when running in the sample image (volume `gateway-data`).
+
+## Authentication & sessions
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET/POST /login` | HTML login. Shows a one-time access token, refresh token, expiry, session dashboard. |
+| `POST /auth/login` | JSON: `{ access_token, refresh_token, expires_in, token_type: "Bearer", session_id }` |
+| `POST /auth/refresh` | Rotates the refresh token. Reuse of a spent refresh token revokes the whole session family. |
+| `GET /auth/sessions` | List the caller's sessions. |
+| `DELETE /auth/sessions/:id` | Revoke one session. |
+| `POST /auth/logout` | Revoke the current session. |
+
+Passwords are **scrypt**-hashed in config. Sessions live in SQLite (`/data/gateway.db`, mode `0600`) so they survive restarts.
+
+Optional long-lived API tokens are stored as `sha256$...` hashes in `users.<id>.apiTokenHashes` and work as `Authorization: Bearer` for MCP clients that cannot do OAuth or refresh.
+
+## Bot profile
+
+After login, each user can set a **bot name** and **bot icon** (PNG/JPEG/WebP, size-capped). Persisted as:
+
+- `/data/profiles/<user>.json`
+- `/data/uploads/<user>-avatar.<ext>`
+
+API: `GET/PUT /api/bot-profile`, `POST/GET /api/bot-profile/icon`.
+
+The name is reflected in the dashboard and in MCP `initialize` `serverInfo`. The gateway **attempts** to PATCH/PUT common Anytype account endpoints; the local HTTP API typically does **not** expose bot name/avatar mutation. That failure is non-fatal. The UI and this README state clearly that the profile is stored in the gateway.
+
+## Spaces (invite by link, no SSH)
+
+The dashboard **Spaces** section lists the user's Anytype spaces and accepts an invite link:
+
+- `https://<host>/<cid>#<key>`
+- `anytype://invite/?cid=<cid>&key=<key>`
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/spaces` | List spaces for the authenticated user. |
+| `POST /api/spaces/join` | Join via invite link (strict server-side validation). |
+| `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. |
+
+Malformed links (shell metacharacters, wrong scheme, short cid/key) return `400`. Invite keys are **never** written to the audit log.
+
+Join result is either immediate or **pending** — if Anytype needs approval, open Desktop → **Members → Requests**.
+
+### space-helper (internal only)
+
+Each user maps to an optional `spaceControl` (or `spaceControlUrl` + `spaceControlToken`) pointing at `space-helper/` — a ~80-line Node server that:
+
+1. Checks a Bearer token
+2. Validates the invite URL
+3. Runs `execFile(anytype, ['space', 'list'|'join'|'leave', ...])` — **array args, never a shell**
+
+Do not publish helper ports. Do not mount Docker sockets. Helpers talk to `anytype` on the private compose network.
+
+## Admin event log
+
+`admin.username` / `admin.passwordHash` are **not** MCP users.
+
+- `GET/POST /admin/login`, `POST /admin/logout`
+- `GET /admin` HTML table
+- `GET /admin/api/events?user=&from=&to=&type=`
+
+Events include `auth.login`, `auth.refresh`, `auth.logout`, `mcp.connect`, `mcp.request`, `tools/call`, `spaces.join`, `spaces.leave` with actor, timestamp, read/write class, tool name, `space_id` when present, status, latency. Passwords, Bearer tokens, refresh tokens, Anytype API keys, and invite keys are never logged.
+
+Unauthenticated `/admin` → `302` to `/admin/login`. `/admin/api/events` → `401`. Regular MCP users cannot sign in as admin.
+
+## Cloudflare Tunnel
+
+1. Create a tunnel whose origin is `http://127.0.0.1:8080` (or `http://gateway:8080` on the Docker network).
+2. Set `publicBaseUrl` and `allowedOrigins` to `https://your-hostname`.
+3. Keep `trustProxy: true` so `X-Forwarded-Proto` / `CF-Connecting-IP` work.
+4. Do not expose `31012`/`31013` or space-helper ports through the tunnel.
+
+## Configuration
+
+`GATEWAY_CONFIG_PATH` (default `./config.json`). See `config.example.json` — it contains **no real secrets**.
+
+```json
+{
+  "users": {
+    "alessandro": {
+      "backend": { "type": "http", "url": "http://anytype-mcp-alessandro:3001/mcp" },
+      "spaceControl": { "url": "http://space-helper-alessandro:8787", "token": "..." }
+    }
+  }
+}
+```
+
+## Development
+
+```bash
+npm run typecheck
+npm test
+npm run build
+```
+
+Node.js 22 LTS. SQLite via `node:sqlite` (`--experimental-sqlite`). Zero runtime npm dependencies.
+
+## Brand assets
+
+Neutral geometry inspired by a warm, quiet workspace aesthetic — **not** Anytype trademarks or logos.
+
+| File | Use |
+| --- | --- |
+| `assets/logo.svg` | README |
+| `public/assets/login-icon.svg` | `/login` and `/admin/login` |
+| `public/favicon.svg` | Vector favicon |
+| `public/favicon.png` | PNG fallback |
+| `public/favicon.ico` | ICO fallback |
+
+## License
+
+MIT

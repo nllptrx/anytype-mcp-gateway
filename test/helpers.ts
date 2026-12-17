@@ -1,0 +1,325 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { hashApiToken, hashPassword, randomToken } from "../src/crypto.js";
+import { parseConfig } from "../src/config.js";
+import { startGateway, type Gateway } from "../src/http/server.js";
+import type { AppConfig } from "../src/types.js";
+
+export const PNG_1x1 = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+export type MockMcp = {
+  url: string;
+  label: string;
+  close: () => Promise<void>;
+};
+
+export type MockHelper = {
+  url: string;
+  token: string;
+  label: string;
+  spaces: Map<string, { id: string; name: string; status: string }>;
+  lastJoin?: string;
+  close: () => Promise<void>;
+};
+
+export type TestEnv = {
+  dir: string;
+  gateway: Gateway;
+  url: string;
+  config: AppConfig;
+  passwords: { alessandro: string; valentina: string; admin: string };
+  apiToken: string;
+  mcpA: MockMcp;
+  mcpB: MockMcp;
+  helperA: MockHelper;
+  helperB: MockHelper;
+  close: () => Promise<void>;
+};
+
+export async function listen(
+  server: ReturnType<typeof createServer>,
+): Promise<{ url: string; close: () => Promise<void> }> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const port = addr && typeof addr === "object" ? addr.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      ),
+  };
+}
+
+export async function readReq(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+export function startMockMcp(label: string): Promise<MockMcp> {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      if (req.method === "DELETE") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      if (req.method === "GET") {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "mcp-session-id": `up-${label}`,
+        });
+        res.write(": ok\n\n");
+        res.end();
+        return;
+      }
+      const raw = await readReq(req);
+      const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+      res.setHeader("content-type", "application/json");
+      res.setHeader("mcp-session-id", `up-${label}`);
+      if (body.method === "initialize") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {} },
+              serverInfo: { name: label, version: "0.0.1" },
+            },
+          }),
+        );
+        return;
+      }
+      if (body.method === "tools/list") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: `whoami_${label}`,
+                  description: "Tenant identity",
+                  inputSchema: { type: "object" },
+                },
+              ],
+            },
+          }),
+        );
+        return;
+      }
+      if (body.method === "tools/call") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: label }],
+            },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? null, result: {} }));
+    })().catch(() => {
+      res.writeHead(500);
+      res.end();
+    });
+  });
+  return listen(server).then((l) => ({ url: `${l.url}/mcp`, label, close: l.close }));
+}
+
+export function startMockHelper(label: string): Promise<MockHelper> {
+  const token = randomToken();
+  const spaces = new Map<string, { id: string; name: string; status: string }>([
+    [`${label}-home`, { id: `${label}-home`, name: `${label} home`, status: "ok" }],
+  ]);
+  const helper: MockHelper = {
+    url: "",
+    token,
+    label,
+    spaces,
+    close: async () => undefined,
+  };
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://helper.local");
+      const send = (status: number, body: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method === "GET" && url.pathname === "/health") {
+        send(200, { status: "ok" });
+        return;
+      }
+      const auth = req.headers.authorization ?? "";
+      if (auth !== `Bearer ${token}`) {
+        send(401, { error: "unauthorized" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/spaces") {
+        send(200, { spaces: [...spaces.values()] });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/spaces/join") {
+        const body = JSON.parse((await readReq(req)).toString("utf8") || "{}") as {
+          inviteUrl?: string;
+        };
+        helper.lastJoin = body.inviteUrl;
+        const invite = String(body.inviteUrl ?? "");
+        if (/pending/i.test(invite)) {
+          send(200, {
+            status: "pending",
+            message: "Join requested. Approve it in Anytype Desktop → Members → Requests.",
+            spaceId: `${label}-pending`,
+          });
+          return;
+        }
+        const id = `${label}-joined`;
+        spaces.set(id, { id, name: "Joined space", status: "ok" });
+        send(200, { status: "joined", message: "Joined the space.", spaceId: id });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/spaces/leave") {
+        const body = JSON.parse((await readReq(req)).toString("utf8") || "{}") as {
+          spaceId?: string;
+        };
+        const id = String(body.spaceId ?? "");
+        spaces.delete(id);
+        send(200, { ok: true });
+        return;
+      }
+      send(404, { error: "not_found" });
+    })().catch(() => {
+      res.writeHead(500);
+      res.end();
+    });
+  });
+  return listen(server).then((l) => {
+    helper.url = l.url;
+    helper.close = l.close;
+    return helper;
+  });
+}
+
+export async function startTestEnv(): Promise<TestEnv> {
+  const dir = await mkdtemp(join(tmpdir(), "agw-"));
+  const passwords = {
+    alessandro: "alessandro-pass",
+    valentina: "valentina-pass",
+    admin: "admin-pass",
+  };
+  const [hashA, hashV, hashAdmin] = await Promise.all([
+    hashPassword(passwords.alessandro),
+    hashPassword(passwords.valentina),
+    hashPassword(passwords.admin),
+  ]);
+  const apiToken = randomToken();
+  const [mcpA, mcpB, helperA, helperB] = await Promise.all([
+    startMockMcp("alessandro"),
+    startMockMcp("valentina"),
+    startMockHelper("alessandro"),
+    startMockHelper("valentina"),
+  ]);
+  const config = parseConfig({
+    listen: { host: "127.0.0.1", port: 0 },
+    publicBaseUrl: "http://127.0.0.1",
+    allowedOrigins: ["http://127.0.0.1", "https://mcp.example.test"],
+    dataDir: dir,
+    auditLogPath: join(dir, "audit.jsonl"),
+    accessTokenTtlSeconds: 3600,
+    trustProxy: false,
+    admin: { username: "admin", passwordHash: hashAdmin },
+    users: {
+      alessandro: {
+        passwordHash: hashA,
+        displayName: "Alessandro bot",
+        apiTokenHashes: [hashApiToken(apiToken)],
+        backend: { type: "http", url: mcpA.url },
+        spaceControl: { url: helperA.url, token: helperA.token },
+      },
+      valentina: {
+        passwordHash: hashV,
+        displayName: "Valentina bot",
+        backend: { type: "http", url: mcpB.url },
+        spaceControl: { url: helperB.url, token: helperB.token },
+      },
+    },
+  });
+  const gateway = await startGateway(config, { host: "127.0.0.1", port: 0 });
+  config.publicBaseUrl = gateway.url;
+  return {
+    dir,
+    gateway,
+    url: gateway.url,
+    config,
+    passwords,
+    apiToken,
+    mcpA,
+    mcpB,
+    helperA,
+    helperB,
+    close: async () => {
+      await gateway.close();
+      await Promise.all([mcpA.close(), mcpB.close(), helperA.close(), helperB.close()]);
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+export async function login(
+  env: TestEnv,
+  username: "alessandro" | "valentina",
+): Promise<{
+  access: string;
+  refresh: string;
+  sessionId: string;
+  headers: Record<string, string>;
+}> {
+  const res = await fetch(`${env.url}/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ username, password: env.passwords[username] }),
+  });
+  const body = (await res.json()) as {
+    access_token: string;
+    refresh_token: string;
+    session_id: string;
+  };
+  if (!res.ok) {
+    throw new Error(`login failed ${res.status}`);
+  }
+  return {
+    access: body.access_token,
+    refresh: body.refresh_token,
+    sessionId: body.session_id,
+    headers: {
+      authorization: `Bearer ${body.access_token}`,
+      accept: "application/json",
+      "content-type": "application/json",
+    },
+  };
+}
+
+export function cookieFrom(res: Response, name: string): string | null {
+  const raw = res.headers.getSetCookie?.() ?? [];
+  for (const c of raw) {
+    if (c.startsWith(`${name}=`)) {
+      return c.split(";")[0] ?? null;
+    }
+  }
+  const fallback = res.headers.get("set-cookie");
+  if (fallback?.startsWith(`${name}=`)) {
+    return fallback.split(";")[0] ?? null;
+  }
+  return null;
+}
