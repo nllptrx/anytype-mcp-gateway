@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { HttpBackendConfig } from "../types.js";
 import { header } from "../util.js";
+import { consumeSseFrames, transformSseDocumentWith } from "./space-guard.js";
 
 export type ProxyResult = {
   status: number;
@@ -23,6 +24,7 @@ export async function proxyToHttpBackend(input: {
   extraHeaders?: Record<string, string>;
   signal?: AbortSignal;
   pipeTo?: ServerResponse;
+  sseTransform?: (rawEvent: string) => string;
 }): Promise<ProxyResult> {
   const headers = new Headers();
   headers.set("accept", input.accept ?? "application/json, text/event-stream");
@@ -69,36 +71,12 @@ export async function proxyToHttpBackend(input: {
 
   const isSse = (contentType ?? "").includes("text/event-stream");
   if (isSse && input.pipeTo) {
-    const dest = input.pipeTo;
-    if (!dest.headersSent) {
-      dest.writeHead(response.status, {
-        "content-type": contentType ?? "text/event-stream",
-        "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
-        "x-accel-buffering": "no",
-        ...(mcpSessionId ? { "mcp-session-id": mcpSessionId } : {}),
-        ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
-      });
-    }
-    if (response.body) {
-      const reader = response.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) {
-            break;
-          }
-          if (value) {
-            dest.write(Buffer.from(value));
-          }
-        }
-      } finally {
-        reader.releaseLock();
-        dest.end();
-      }
-    } else {
-      dest.end();
-    }
+    await pipeSse(response, input.pipeTo, {
+      contentType,
+      mcpSessionId,
+      protocolVersion,
+      transform: input.sseTransform,
+    });
     return {
       status: response.status,
       contentType,
@@ -109,7 +87,14 @@ export async function proxyToHttpBackend(input: {
     };
   }
 
-  const buf = Buffer.from(await response.arrayBuffer());
+  let buf = Buffer.from(await response.arrayBuffer());
+  if (isSse && input.sseTransform && buf.length > 0) {
+    const transformed = transformSseDocumentWith(
+      buf.toString("utf8"),
+      input.sseTransform,
+    );
+    buf = Buffer.from(transformed, "utf8");
+  }
   return {
     status: response.status,
     contentType,
@@ -118,6 +103,72 @@ export async function proxyToHttpBackend(input: {
     body: buf,
     streamed: false,
   };
+}
+
+async function pipeSse(
+  response: Response,
+  dest: ServerResponse,
+  opts: {
+    contentType: string | null;
+    mcpSessionId: string | null;
+    protocolVersion: string | null;
+    transform?: (rawEvent: string) => string;
+  },
+): Promise<void> {
+  if (!dest.headersSent) {
+    dest.writeHead(response.status, {
+      "content-type": opts.contentType ?? "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+      ...(opts.mcpSessionId ? { "mcp-session-id": opts.mcpSessionId } : {}),
+      ...(opts.protocolVersion
+        ? { "mcp-protocol-version": opts.protocolVersion }
+        : {}),
+    });
+  }
+  if (!response.body) {
+    dest.end();
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+      }
+      if (done) {
+        buffer += decoder.decode();
+      }
+      if (opts.transform) {
+        const { emitted, rest } = consumeSseFrames(buffer, opts.transform);
+        if (emitted.length > 0) {
+          dest.write(emitted);
+        }
+        buffer = rest;
+        if (done) {
+          if (buffer.length > 0) {
+            dest.write(opts.transform(buffer));
+          }
+          break;
+        }
+      } else if (value) {
+        dest.write(Buffer.from(value));
+        buffer = "";
+        if (done) {
+          break;
+        }
+      } else if (done) {
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+    dest.end();
+  }
 }
 
 export function acceptHeader(req: IncomingMessage): string {

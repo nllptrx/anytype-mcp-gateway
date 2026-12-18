@@ -109,6 +109,14 @@ describe("spaces", { concurrency: false }, () => {
     assert.equal(err.error, "protected_space");
     assert.match(err.error_description, /Personal space cannot be left/);
 
+    const postLeave = await fetch(`${env.url}/api/spaces/alessandro-home/leave`, {
+      method: "POST",
+      headers: a.headers,
+    });
+    assert.equal(postLeave.status, 400);
+    const postErr = (await postLeave.json()) as { error: string };
+    assert.equal(postErr.error, "protected_space");
+
     const still = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
     const stillBody = (await still.json()) as { spaces: Array<{ id: string }> };
     assert.ok(stillBody.spaces.some((s) => s.id === "alessandro-home"));

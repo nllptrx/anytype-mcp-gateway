@@ -17,6 +17,13 @@ import {
   jsonRpcError,
   parseMcpPayload,
 } from "./jsonrpc.js";
+import {
+  filterProtectedSpaces,
+  mergeJsonRpcPayloads,
+  partitionProtectedMessages,
+  protectedSpaceIdSet,
+  transformSseEvent,
+} from "./space-guard.js";
 import { createStdioBridge, type StdioBridge } from "./stdio.js";
 import type { BotProfileStore } from "../profiles/bot.js";
 
@@ -147,10 +154,83 @@ export class McpRouter {
       method === "tools/call" ? extractToolName(request?.params) : null;
     const spaces = extractSpaces(request?.params);
     const actionClass = classifyAction(method, toolName);
+    const protectedIds = protectedSpaceIdSet(user);
+    const wasBatch = Array.isArray(payload);
+    const { allowed, blockedResults, blockedRequests } =
+      partitionProtectedMessages(parsed.messages, protectedIds);
+
+    const headers: Record<string, string> = {
+      "mcp-session-id": mcpSession.id,
+    };
+    if (protocolCheck.version) {
+      headers["mcp-protocol-version"] = protocolCheck.version;
+    }
+
+    for (const blocked of blockedRequests) {
+      const blockedTool =
+        blocked.method === "tools/call" ? extractToolName(blocked.params) : null;
+      const blockedSpaces = extractSpaces(blocked.params);
+      await this.audit.record({
+        ts: Date.now(),
+        userId: principal.userId,
+        sessionId: principal.sessionId,
+        mcpSessionId: mcpSession.id,
+        type: blocked.method === "tools/call" ? "tools/call" : "mcp.request",
+        actionClass: classifyAction(blocked.method, blockedTool),
+        method: blocked.method,
+        toolName: blockedTool,
+        spaceId: blockedSpaces.spaceId,
+        spaces: blockedSpaces.spaces,
+        status: "403",
+        latencyMs: Date.now() - started,
+        detail: "protected space",
+      });
+    }
 
     try {
-      if (parsed.onlyNotificationsOrResponses) {
-        await this.forward(principal, mcpSession.id, parsed.messages, body, req);
+      if (allowed.length === 0) {
+        const out = mergeJsonRpcPayloads(
+          wasBatch,
+          parsed.messages,
+          blockedResults,
+          null,
+        );
+        this.writeMcpPayload(req, res, headers, out);
+        return;
+      }
+
+      const allowedParsed = parseMcpPayload(
+        allowed.length === 1 && !wasBatch ? allowed[0] : allowed,
+      );
+      const unchanged =
+        blockedRequests.length === 0 &&
+        allowed.length === parsed.messages.length;
+      const forwardBody = unchanged
+        ? body
+        : Buffer.from(
+            JSON.stringify(wasBatch ? allowed : allowed[0]),
+            "utf8",
+          );
+
+      if (allowedParsed.onlyNotificationsOrResponses) {
+        await this.forward(
+          principal,
+          mcpSession.id,
+          allowed,
+          forwardBody,
+          req,
+          protectedIds,
+        );
+        if (blockedResults.length > 0) {
+          const out = mergeJsonRpcPayloads(
+            wasBatch,
+            parsed.messages,
+            blockedResults,
+            null,
+          );
+          this.writeMcpPayload(req, res, headers, out);
+          return;
+        }
         await this.audit.record({
           ts: Date.now(),
           userId: principal.userId,
@@ -173,9 +253,10 @@ export class McpRouter {
       const result = await this.forward(
         principal,
         mcpSession.id,
-        parsed.messages,
-        body,
+        allowed,
+        forwardBody,
         req,
+        protectedIds,
       );
 
       if (isInitialize) {
@@ -191,14 +272,13 @@ export class McpRouter {
         }
       }
 
-      const headers: Record<string, string> = {
-        "mcp-session-id": mcpSession.id,
-      };
-      if (protocolCheck.version) {
-        headers["mcp-protocol-version"] = protocolCheck.version;
-      }
+      result.payload = mergeJsonRpcPayloads(
+        wasBatch,
+        parsed.messages,
+        blockedResults,
+        result.payload,
+      );
 
-      const useSse = wantsSse(req) && !wantsJson(req);
       await this.audit.record({
         ts: Date.now(),
         userId: principal.userId,
@@ -219,25 +299,7 @@ export class McpRouter {
         latencyMs: Date.now() - started,
       });
 
-      if (useSse) {
-        res.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache, no-transform",
-          connection: "keep-alive",
-          "x-accel-buffering": "no",
-          ...headers,
-        });
-        res.write("id: 0\ndata: \n\n");
-        res.write(`event: message\ndata: ${JSON.stringify(result.payload)}\n\n`);
-        res.end();
-        return;
-      }
-
-      res.writeHead(200, {
-        "content-type": "application/json",
-        ...headers,
-      });
-      res.end(JSON.stringify(result.payload));
+      this.writeMcpPayload(req, res, headers, result.payload);
     } catch (err) {
       await this.audit.record({
         ts: Date.now(),
@@ -310,6 +372,7 @@ export class McpRouter {
     if (user?.backend.type === "http") {
       const ac = new AbortController();
       req.on("close", () => ac.abort());
+      const protectedIds = protectedSpaceIdSet(user);
       try {
         await proxyToHttpBackend({
           backend: user.backend,
@@ -320,6 +383,10 @@ export class McpRouter {
           lastEventId: header(req, "last-event-id"),
           signal: ac.signal,
           pipeTo: res,
+          sseTransform:
+            protectedIds.size > 0
+              ? (raw) => transformSseEvent(raw, protectedIds)
+              : undefined,
         });
       } catch {
         if (!res.headersSent) {
@@ -425,6 +492,7 @@ export class McpRouter {
     messages: JsonRpcMessage[],
     rawBody: Buffer,
     req: IncomingMessage,
+    protectedIds: Set<string>,
   ): Promise<{ payload: unknown; upstreamSessionId: string | null }> {
     const user = this.config.users[principal.userId];
     if (!user) {
@@ -434,6 +502,10 @@ export class McpRouter {
     if (!session) {
       throw new Error("missing session");
     }
+    const sseTransform =
+      protectedIds.size > 0
+        ? (raw: string) => transformSseEvent(raw, protectedIds)
+        : undefined;
     if (user.backend.type === "http") {
       const isInitialize = firstMethod(messages) === "initialize";
       const proxied = await proxyToHttpBackend({
@@ -445,6 +517,7 @@ export class McpRouter {
         upstreamSessionId: isInitialize ? null : session.upstreamSessionId,
         protocolVersion:
           header(req, "mcp-protocol-version") ?? session.protocolVersion,
+        sseTransform,
       });
       let payload: unknown = null;
       if (proxied.body.length > 0) {
@@ -458,6 +531,9 @@ export class McpRouter {
             payload = text;
           }
         }
+      }
+      if (protectedIds.size > 0) {
+        payload = filterProtectedSpaces(payload, protectedIds);
       }
       if (proxied.status >= 400) {
         throw new Error(`upstream HTTP ${proxied.status}`);
@@ -476,6 +552,9 @@ export class McpRouter {
         last = result;
       }
     }
+    if (protectedIds.size > 0) {
+      last = filterProtectedSpaces(last, protectedIds);
+    }
     return { payload: last, upstreamSessionId: null };
   }
 
@@ -488,11 +567,14 @@ export class McpRouter {
     if (!user || user.backend.type !== "stdio") {
       throw new Error("stdio backend not configured");
     }
+    const protectedIds = protectedSpaceIdSet(user);
     const bridge = createStdioBridge(userId, user.backend);
     bridge.on("message", (msg: unknown) => {
+      const filtered =
+        protectedIds.size > 0 ? filterProtectedSpaces(msg, protectedIds) : msg;
       const streams = this.sseQueues.get(sessionId) ?? [];
       for (const stream of streams) {
-        stream.write(`event: message\ndata: ${JSON.stringify(msg)}\n\n`);
+        stream.write(`event: message\ndata: ${JSON.stringify(filtered)}\n\n`);
       }
     });
     bridge.on("stderr", (chunk: string) => {
@@ -561,6 +643,35 @@ export class McpRouter {
       return { ok: false, version: raw };
     }
     return { ok: true, version: raw };
+  }
+
+  private writeMcpPayload(
+    req: IncomingMessage,
+    res: ServerResponse,
+    headers: Record<string, string>,
+    payload: unknown,
+  ): void {
+    const useSse = wantsSse(req) && !wantsJson(req);
+    if (useSse) {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+        ...headers,
+      });
+      res.write("id: 0\ndata: \n\n");
+      res.write(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+      res.end();
+      return;
+    }
+    const body = JSON.stringify(payload);
+    res.writeHead(200, {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body).toString(),
+      ...headers,
+    });
+    res.end(body);
   }
 
   private json(res: ServerResponse, status: number, body: unknown): void {

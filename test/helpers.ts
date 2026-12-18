@@ -22,6 +22,7 @@ export function pngOfSize(bytes: number): Buffer {
 export type MockMcp = {
   url: string;
   label: string;
+  requests: unknown[];
   close: () => Promise<void>;
 };
 
@@ -71,7 +72,80 @@ export async function readReq(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+function listSpacesPayload(label: string, id: unknown) {
+  const spaces = [
+    { id: `${label}-home`, name: "Home", space_id: `${label}-home` },
+    { id: `${label}-work`, name: "Work", space_id: `${label}-work` },
+  ];
+  const listing = {
+    data: spaces,
+    spaces,
+    pagination: { total: 2, has_more: false },
+  };
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      content: [{ type: "text", text: JSON.stringify(listing) }],
+      structuredContent: listing,
+    },
+  };
+}
+
+function handleMockMcpMessage(label: string, msg: Record<string, unknown>): unknown | null {
+  if (!("id" in msg) && typeof msg["method"] === "string") {
+    return null;
+  }
+  const method = msg["method"];
+  const id = msg["id"] ?? null;
+  if (method === "initialize") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: "2025-03-26",
+        capabilities: { tools: {} },
+        serverInfo: { name: label, version: "0.0.1" },
+      },
+    };
+  }
+  if (method === "tools/list") {
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        tools: [
+          {
+            name: `whoami_${label}`,
+            description: "Tenant identity",
+            inputSchema: { type: "object" },
+          },
+        ],
+      },
+    };
+  }
+  if (method === "tools/call") {
+    const params = msg["params"];
+    const name =
+      params && typeof params === "object" && !Array.isArray(params)
+        ? String((params as { name?: unknown }).name ?? "")
+        : "";
+    if (name === "API-list-spaces" || name === "list-spaces") {
+      return listSpacesPayload(label, id);
+    }
+    return {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [{ type: "text", text: label }],
+      },
+    };
+  }
+  return { jsonrpc: "2.0", id, result: {} };
+}
+
 export function startMockMcp(label: string): Promise<MockMcp> {
+  const requests: unknown[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       if (req.method === "DELETE") {
@@ -85,64 +159,65 @@ export function startMockMcp(label: string): Promise<MockMcp> {
           "mcp-session-id": `up-${label}`,
         });
         res.write(": ok\n\n");
+        res.write(
+          `event: message\ndata: ${JSON.stringify(listSpacesPayload(label, "sse-get"))}\n\n`,
+        );
         res.end();
         return;
       }
       const raw = await readReq(req);
       const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
-      res.setHeader("content-type", "application/json");
-      res.setHeader("mcp-session-id", `up-${label}`);
-      if (body.method === "initialize") {
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              protocolVersion: "2025-03-26",
-              capabilities: { tools: {} },
-              serverInfo: { name: label, version: "0.0.1" },
-            },
-          }),
-        );
+      requests.push(body);
+      const accept = String(req.headers.accept ?? "");
+      const asSse =
+        accept.includes("text/event-stream") && !accept.includes("application/json");
+      const send = (obj: unknown) => {
+        if (asSse) {
+          const payload = JSON.stringify(obj);
+          const frame = `event: message\ndata: ${payload}\n\n`;
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "mcp-session-id": `up-${label}`,
+            "content-length": Buffer.byteLength(frame).toString(),
+          });
+          res.end(frame);
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": "application/json",
+          "mcp-session-id": `up-${label}`,
+        });
+        res.end(JSON.stringify(obj));
+      };
+      if (Array.isArray(body)) {
+        const out = body
+          .map((item) =>
+            item && typeof item === "object" && !Array.isArray(item)
+              ? handleMockMcpMessage(label, item as Record<string, unknown>)
+              : { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
+          )
+          .filter((item) => item != null);
+        send(out);
         return;
       }
-      if (body.method === "tools/list") {
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              tools: [
-                {
-                  name: `whoami_${label}`,
-                  description: "Tenant identity",
-                  inputSchema: { type: "object" },
-                },
-              ],
-            },
-          }),
-        );
-        return;
-      }
-      if (body.method === "tools/call") {
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: body.id,
-            result: {
-              content: [{ type: "text", text: label }],
-            },
-          }),
-        );
-        return;
-      }
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? null, result: {} }));
+      const msg =
+        body && typeof body === "object" && !Array.isArray(body)
+          ? handleMockMcpMessage(label, body as Record<string, unknown>)
+          : { jsonrpc: "2.0", id: null, result: {} };
+      send(msg ?? { jsonrpc: "2.0", id: null, result: {} });
     })().catch(() => {
-      res.writeHead(500);
+      if (!res.headersSent) {
+        res.writeHead(500);
+      }
       res.end();
     });
   });
-  return listen(server).then((l) => ({ url: `${l.url}/mcp`, label, close: l.close }));
+  return listen(server).then((l) => ({
+    url: `${l.url}/mcp`,
+    label,
+    requests,
+    close: l.close,
+  }));
 }
 
 export function startMockHelper(label: string): Promise<MockHelper> {
