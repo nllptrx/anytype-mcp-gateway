@@ -97,7 +97,7 @@ describe("mcp routing", () => {
     const toolsA = (await listA.json()) as { result?: { tools?: Array<{ name: string }> } };
     assert.deepEqual(
       toolsA.result?.tools?.map((t) => t.name),
-      ["whoami_alessandro"],
+      ["whoami_alessandro", "API-join-space", "API-leave-space"],
     );
 
     const listV = await mcpCall(
@@ -109,7 +109,7 @@ describe("mcp routing", () => {
     const toolsV = (await listV.json()) as { result?: { tools?: Array<{ name: string }> } };
     assert.deepEqual(
       toolsV.result?.tools?.map((t) => t.name),
-      ["whoami_valentina"],
+      ["whoami_valentina", "API-join-space", "API-leave-space"],
     );
 
     const callA = await mcpCall(
@@ -410,7 +410,217 @@ describe("mcp routing", () => {
     assert.equal(called.result?.isError, undefined);
     assert.equal(called.result?.content?.[0]?.text, "valentina");
   });
+
+  it("injects API-join-space and API-leave-space into tools/list JSON when spaceControl is set", async () => {
+    const a = await login(env, "alessandro");
+    const session = await initSession(env, a.access);
+    const res = await mcpCall(
+      env,
+      a.access,
+      { jsonrpc: "2.0", id: 81, method: "tools/list", params: {} },
+      { "mcp-session-id": session },
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      result?: { tools?: Array<{ name: string; inputSchema?: { required?: string[] } }> };
+    };
+    const names = body.result?.tools?.map((t) => t.name) ?? [];
+    assert.ok(names.includes("API-join-space"));
+    assert.ok(names.includes("API-leave-space"));
+    const join = body.result?.tools?.find((t) => t.name === "API-join-space");
+    const leave = body.result?.tools?.find((t) => t.name === "API-leave-space");
+    assert.deepEqual(join?.inputSchema?.required, ["invite_url"]);
+    assert.deepEqual(leave?.inputSchema?.required, ["space_id"]);
+  });
+
+  it("injects gateway space tools into tools/list SSE responses", async () => {
+    const a = await login(env, "alessandro");
+    const session = await initSession(env, a.access);
+    const res = await mcpCall(
+      env,
+      a.access,
+      { jsonrpc: "2.0", id: 82, method: "tools/list", params: {} },
+      { "mcp-session-id": session, accept: "text/event-stream" },
+    );
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/);
+    const text = await res.text();
+    const dataLine = text
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("data: ") && line.length > 6);
+    assert.ok(dataLine);
+    const payload = JSON.parse(dataLine.slice(6)) as {
+      result?: { tools?: Array<{ name: string }> };
+    };
+    const names = payload.result?.tools?.map((t) => t.name) ?? [];
+    assert.ok(names.includes("API-join-space"));
+    assert.ok(names.includes("API-leave-space"));
+  });
+
+  it("does not advertise gateway space tools when spaceControl is unset", async () => {
+    const g = await login(env, "guest");
+    const session = await initSession(env, g.access);
+    const res = await mcpCall(
+      env,
+      g.access,
+      { jsonrpc: "2.0", id: 83, method: "tools/list", params: {} },
+      { "mcp-session-id": session },
+    );
+    const body = (await res.json()) as { result?: { tools?: Array<{ name: string }> } };
+    const names = body.result?.tools?.map((t) => t.name) ?? [];
+    assert.equal(names.includes("API-join-space"), false);
+    assert.equal(names.includes("API-leave-space"), false);
+  });
+
+  it("joins a space via API-join-space without forwarding to upstream MCP", async () => {
+    const a = await login(env, "alessandro");
+    const session = await initSession(env, a.access);
+    const before = env.mcpA.requests.length;
+    const invite = "https://invite.example.com/bafyreiabcdefgxyz#secretKeyValue99";
+    const res = await mcpCall(
+      env,
+      a.access,
+      {
+        jsonrpc: "2.0",
+        id: 84,
+        method: "tools/call",
+        params: { name: "API-join-space", arguments: { invite_url: invite } },
+      },
+      { "mcp-session-id": session },
+    );
+    assert.equal(res.status, 200);
+    const parsed = parseToolJson(await res.json());
+    assert.equal(parsed.isError, false);
+    assert.equal(parsed.data.status, "joined");
+    assert.equal(parsed.data.space_id, "alessandro-joined");
+    assert.ok(env.helperA.lastJoin?.startsWith("https://invite.example.com/"));
+    assert.equal(env.mcpA.requests.length, before);
+
+    const alias = await mcpCall(
+      env,
+      a.access,
+      {
+        jsonrpc: "2.0",
+        id: 85,
+        method: "tools/call",
+        params: {
+          name: "API-join-space",
+          arguments: { inviteUrl: "https://invite.example.com/bafyreisecondinvite#secretKeyValue99" },
+        },
+      },
+      { "mcp-session-id": session },
+    );
+    const aliased = parseToolJson(await alias.json());
+    assert.equal(aliased.isError, false);
+    assert.equal(aliased.data.status, "joined");
+  });
+
+  it("returns isError from API-join-space on invalid invites and when unconfigured", async () => {
+    const a = await login(env, "alessandro");
+    const session = await initSession(env, a.access);
+    const bad = await mcpCall(
+      env,
+      a.access,
+      {
+        jsonrpc: "2.0",
+        id: 86,
+        method: "tools/call",
+        params: { name: "API-join-space", arguments: { invite_url: "not-a-link" } },
+      },
+      { "mcp-session-id": session },
+    );
+    const badBody = parseToolJson(await bad.json());
+    assert.equal(badBody.isError, true);
+    assert.equal(badBody.data.error, "invalid_invite");
+
+    const g = await login(env, "guest");
+    const guestSession = await initSession(env, g.access);
+    const unconfigured = await mcpCall(
+      env,
+      g.access,
+      {
+        jsonrpc: "2.0",
+        id: 87,
+        method: "tools/call",
+        params: {
+          name: "API-join-space",
+          arguments: { invite_url: "https://invite.example.com/bafyreiabcdefgxyz#secretKeyValue99" },
+        },
+      },
+      { "mcp-session-id": guestSession },
+    );
+    const unconf = parseToolJson(await unconfigured.json());
+    assert.equal(unconf.isError, true);
+    assert.equal(unconf.data.error, "space_control_unconfigured");
+  });
+
+  it("leaves a space via API-leave-space and refuses protected personal spaces", async () => {
+    const a = await login(env, "alessandro");
+    const session = await initSession(env, a.access);
+    const before = env.mcpA.requests.length;
+
+    const leave = await mcpCall(
+      env,
+      a.access,
+      {
+        jsonrpc: "2.0",
+        id: 88,
+        method: "tools/call",
+        params: { name: "API-leave-space", arguments: { spaceId: "alessandro-unnamed" } },
+      },
+      { "mcp-session-id": session },
+    );
+    const left = parseToolJson(await leave.json());
+    assert.equal(left.isError, false);
+    assert.equal(left.data.ok, true);
+    assert.equal(left.data.space_id, "alessandro-unnamed");
+    assert.equal(env.helperA.spaces.has("alessandro-unnamed"), false);
+    assert.equal(env.mcpA.requests.length, before);
+
+    const blocked = await mcpCall(
+      env,
+      a.access,
+      {
+        jsonrpc: "2.0",
+        id: 89,
+        method: "tools/call",
+        params: { name: "API-leave-space", arguments: { space_id: "alessandro-home" } },
+      },
+      { "mcp-session-id": session },
+    );
+    const refused = parseToolJson(await blocked.json());
+    assert.equal(refused.isError, true);
+    assert.equal(refused.data.error, "protected_space");
+    assert.match(String(refused.data.error_description), /Personal space cannot be left/);
+    assert.equal(env.helperA.spaces.has("alessandro-home"), true);
+    assert.equal(env.mcpA.requests.length, before);
+
+    const audit = await readFile(env.config.auditLogPath, "utf8");
+    assert.match(audit, /"type":"spaces.join"/);
+    assert.match(audit, /"type":"spaces.leave"/);
+    assert.match(audit, /"detail":"protected space"/);
+  });
 });
+
+function parseToolJson(body: unknown): {
+  isError: boolean;
+  data: Record<string, unknown>;
+} {
+  const typed = body as {
+    result?: { isError?: boolean; content?: Array<{ text: string }> };
+  };
+  const text = typed.result?.content?.[0]?.text ?? "{}";
+  let data: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      data = parsed as Record<string, unknown>;
+    }
+  } catch {
+    data = { text };
+  }
+  return { isError: typed.result?.isError === true, data };
+}
 
 async function initSession(env: TestEnv, token: string): Promise<string> {
   const init = await mcpCall(env, token, {

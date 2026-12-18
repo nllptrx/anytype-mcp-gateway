@@ -46,6 +46,7 @@ Implements [Streamable HTTP](https://modelcontextprotocol.io/specification/lates
 | RFC 8414 | `GET /.well-known/oauth-authorization-server` |
 | OAuth 2.1 | Authorization Code + PKCE S256 (`/authorize`, `/token` with `authorization_code` and `refresh_token`). Optional DCR at `POST /register`. |
 | Protected spaces | `users[].spaceControl.protectedSpaceIds` are never forwarded on `/mcp` (JSON-RPC `tools/call` / `resources/read` that reference those ids return an MCP error). `API-list-spaces` JSON and SSE responses drop those entries. The dashboard marks them Personal / Protected and `/api/spaces` leave returns `400`. |
+| Gateway space tools | When `spaceControl` is configured, `/mcp` `tools/list` advertises `API-join-space` and `API-leave-space`. Calls are handled by the gateway (same helper as `/api/spaces`) and never forwarded upstream. Leave refuses protected personal spaces. |
 
 Backends:
 

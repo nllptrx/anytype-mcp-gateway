@@ -40,7 +40,7 @@ export type TestEnv = {
   gateway: Gateway;
   url: string;
   config: AppConfig;
-  passwords: { alessandro: string; valentina: string; admin: string };
+  passwords: { alessandro: string; valentina: string; admin: string; guest: string };
   apiToken: string;
   mcpA: MockMcp;
   mcpB: MockMcp;
@@ -300,11 +300,13 @@ export async function startTestEnv(): Promise<TestEnv> {
     alessandro: "alessandro-pass",
     valentina: "valentina-pass",
     admin: "admin-pass",
+    guest: "guest-pass",
   };
-  const [hashA, hashV, hashAdmin] = await Promise.all([
+  const [hashA, hashV, hashAdmin, hashGuest] = await Promise.all([
     hashPassword(passwords.alessandro),
     hashPassword(passwords.valentina),
     hashPassword(passwords.admin),
+    hashPassword(passwords.guest),
   ]);
   const apiToken = randomToken();
   const [mcpA, mcpB, helperA, helperB] = await Promise.all([
@@ -340,6 +342,11 @@ export async function startTestEnv(): Promise<TestEnv> {
         backend: { type: "http", url: mcpB.url },
         spaceControl: { url: helperB.url, token: helperB.token },
       },
+      guest: {
+        passwordHash: hashGuest,
+        displayName: "Guest bot",
+        backend: { type: "http", url: mcpA.url },
+      },
     },
   });
   const gateway = await startGateway(config, { host: "127.0.0.1", port: 0 });
@@ -365,7 +372,7 @@ export async function startTestEnv(): Promise<TestEnv> {
 
 export async function login(
   env: TestEnv,
-  username: "alessandro" | "valentina",
+  username: "alessandro" | "valentina" | "guest",
 ): Promise<{
   access: string;
   refresh: string;

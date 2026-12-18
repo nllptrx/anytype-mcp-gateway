@@ -1,7 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AuditLogger } from "../audit.js";
 import type { Principal } from "../auth/tokens.js";
-import type { AppConfig, BotProfile, JsonRpcMessage } from "../types.js";
+import type {
+  AppConfig,
+  BotProfile,
+  JsonRpcMessage,
+  JsonRpcResponse,
+  UserConfig,
+} from "../types.js";
 import type { Store } from "../store.js";
 import {
   classifyAction,
@@ -24,6 +30,11 @@ import {
   protectedSpaceIdSet,
   transformSseEvent,
 } from "./space-guard.js";
+import {
+  executeGatewaySpaceTool,
+  injectGatewaySpaceTools,
+  splitGatewaySpaceToolCalls,
+} from "./space-tools.js";
 import { createStdioBridge, type StdioBridge } from "./stdio.js";
 import type { BotProfileStore } from "../profiles/bot.js";
 
@@ -156,8 +167,11 @@ export class McpRouter {
     const actionClass = classifyAction(method, toolName);
     const protectedIds = protectedSpaceIdSet(user);
     const wasBatch = Array.isArray(payload);
+    const { gatewayRequests, rest } = splitGatewaySpaceToolCalls(
+      parsed.messages,
+    );
     const { allowed, blockedResults, blockedRequests } =
-      partitionProtectedMessages(parsed.messages, protectedIds);
+      partitionProtectedMessages(rest, protectedIds);
 
     const headers: Record<string, string> = {
       "mcp-session-id": mcpSession.id,
@@ -187,13 +201,31 @@ export class McpRouter {
       });
     }
 
+    const gatewayResults: JsonRpcResponse[] = [];
+    for (const gatewayRequest of gatewayRequests) {
+      gatewayResults.push(
+        await executeGatewaySpaceTool({
+          request: gatewayRequest,
+          user,
+          audit: this.audit,
+          userId: principal.userId,
+          sessionId: principal.sessionId,
+          mcpSessionId: mcpSession.id,
+        }),
+      );
+    }
+    const localResults = [...blockedResults, ...gatewayResults];
+
     try {
       if (allowed.length === 0) {
-        const out = mergeJsonRpcPayloads(
-          wasBatch,
-          parsed.messages,
-          blockedResults,
-          null,
+        const out = this.decorateSpaceTools(
+          mergeJsonRpcPayloads(
+            wasBatch,
+            parsed.messages,
+            localResults,
+            null,
+          ),
+          user,
         );
         this.writeMcpPayload(req, res, headers, out);
         return;
@@ -204,6 +236,7 @@ export class McpRouter {
       );
       const unchanged =
         blockedRequests.length === 0 &&
+        gatewayRequests.length === 0 &&
         allowed.length === parsed.messages.length;
       const forwardBody = unchanged
         ? body
@@ -221,12 +254,15 @@ export class McpRouter {
           req,
           protectedIds,
         );
-        if (blockedResults.length > 0) {
-          const out = mergeJsonRpcPayloads(
-            wasBatch,
-            parsed.messages,
-            blockedResults,
-            null,
+        if (localResults.length > 0) {
+          const out = this.decorateSpaceTools(
+            mergeJsonRpcPayloads(
+              wasBatch,
+              parsed.messages,
+              localResults,
+              null,
+            ),
+            user,
           );
           this.writeMcpPayload(req, res, headers, out);
           return;
@@ -272,11 +308,14 @@ export class McpRouter {
         }
       }
 
-      result.payload = mergeJsonRpcPayloads(
-        wasBatch,
-        parsed.messages,
-        blockedResults,
-        result.payload,
+      result.payload = this.decorateSpaceTools(
+        mergeJsonRpcPayloads(
+          wasBatch,
+          parsed.messages,
+          localResults,
+          result.payload,
+        ),
+        user,
       );
 
       await this.audit.record({
@@ -582,6 +621,13 @@ export class McpRouter {
     });
     this.stdio.set(sessionId, bridge);
     return bridge;
+  }
+
+  private decorateSpaceTools(payload: unknown, user: UserConfig): unknown {
+    if (!user.spaceControl) {
+      return payload;
+    }
+    return injectGatewaySpaceTools(payload);
   }
 
   private decorateInitialize(payload: unknown, profile: BotProfile): unknown {
