@@ -12,6 +12,13 @@ export const PNG_1x1 = Buffer.from(
   "base64",
 );
 
+export function pngOfSize(bytes: number): Buffer {
+  if (bytes < PNG_1x1.length) {
+    throw new Error(`pngOfSize requires at least ${PNG_1x1.length} bytes`);
+  }
+  return Buffer.concat([PNG_1x1, Buffer.alloc(bytes - PNG_1x1.length)]);
+}
+
 export type MockMcp = {
   url: string;
   label: string;

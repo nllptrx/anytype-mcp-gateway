@@ -5,6 +5,7 @@ import type { AppConfig, UserBackendConfig, UserConfig } from "./types.js";
 
 const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
 export const DEFAULT_RESOURCE_NAME = "Anytype MCP";
+export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
 export function defaultConfigPath(): string {
   return process.env["GATEWAY_CONFIG_PATH"] ?? "./config.json";
@@ -101,7 +102,7 @@ export function parseConfig(raw: unknown): AppConfig {
         ? raw["defaultMcpProtocolVersion"]
         : "2025-03-26",
     maxJsonBodyBytes: intOr(raw["maxJsonBodyBytes"], 1_000_000),
-    maxUploadBytes: intOr(raw["maxUploadBytes"], 512_000),
+    maxUploadBytes: intOr(raw["maxUploadBytes"], DEFAULT_MAX_UPLOAD_BYTES),
     trustProxy: raw["trustProxy"] !== false,
     oauth: {
       allowUnregisteredLoopbackClients: oauthRaw["allowUnregisteredLoopbackClients"] !== false,
