@@ -1,5 +1,21 @@
+import { DEFAULT_BOT_ICON_PATH } from "../profiles/bot.js";
 import { escapeHtml, iso } from "../util.js";
 import type { AuthSession, BotProfile, EventRecord, SpaceInfo } from "../types.js";
+
+const BOT_ICON_API = "/api/bot-profile/icon";
+
+export function spaceDisplayName(space: Pick<SpaceInfo, "id" | "name" | "protected">): string {
+  const name = space.name.trim();
+  if (name && name !== space.id) {
+    return name;
+  }
+  return space.protected ? "Personal space" : "Unnamed space";
+}
+
+function botAvatarImg(className: string, cacheBust = 0): string {
+  const src = `${BOT_ICON_API}?v=${cacheBust}`;
+  return `<img class="${className}" src="${escapeHtml(src)}" alt="" onerror="this.onerror=null;this.src='${DEFAULT_BOT_ICON_PATH}'">`;
+}
 
 export function layout(input: {
   title: string;
@@ -29,7 +45,11 @@ export function layout(input: {
       ${
         input.user
           ? `<div class="who">
-              ${input.iconUrl ? `<img class="avatar" src="${escapeHtml(input.iconUrl)}" alt="">` : ""}
+              ${
+                input.iconUrl
+                  ? `<img class="avatar" src="${escapeHtml(input.iconUrl)}" alt="" onerror="this.onerror=null;this.src='${DEFAULT_BOT_ICON_PATH}'">`
+                  : ""
+              }
               <span>${escapeHtml(input.user)}</span>
             </div>`
           : ""
@@ -145,7 +165,7 @@ export function dashboardPage(input: {
     title: "Dashboard · MCP Gateway",
     heading: input.profile.name,
     user: input.userId,
-    iconUrl: "/api/bot-profile/icon",
+    iconUrl: `${BOT_ICON_API}?v=${input.profile.updatedAt}`,
     body: `
       ${input.message ? `<p class="flash ok">${escapeHtml(input.message)}</p>` : ""}
       ${input.error ? `<p class="flash error">${escapeHtml(input.error)}</p>` : ""}
@@ -166,6 +186,14 @@ export function dashboardPage(input: {
             ? `<p class="meta">Anytype sync: ${input.profile.anytypeSync.synced ? "applied" : "not available on this instance"}.</p>`
             : ""
         }
+        <div class="bot-preview">
+          ${botAvatarImg("avatar avatar-lg", input.profile.updatedAt)}
+          <p class="meta">${
+            input.profile.iconRelativePath
+              ? "Custom bot icon"
+              : "Default placeholder icon"
+          }</p>
+        </div>
         <form method="post" action="/api/bot-profile" class="form">
           <label>Bot name
             <input name="name" maxlength="80" value="${escapeHtml(input.profile.name)}" required>
@@ -178,17 +206,26 @@ export function dashboardPage(input: {
           </label>
           <button type="submit">Upload icon</button>
         </form>
+        ${
+          input.profile.iconRelativePath
+            ? `<form method="post" action="/api/bot-profile/icon/reset" class="form">
+          <button class="ghost" type="submit">Reset to default icon</button>
+        </form>`
+            : ""
+        }
       </section>
       ${spacesSection(input.spaces)}
       <section class="card">
         <h2>Sessions</h2>
-        <table>
-          <thead>
-            <tr><th>ID</th><th>Kind</th><th>Created</th><th>Expires</th><th></th></tr>
-          </thead>
-          <tbody>${sessions || `<tr><td colspan="5">No sessions</td></tr>`}</tbody>
-        </table>
-        <form method="post" action="/auth/logout">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Kind</th><th>Created</th><th>Expires</th><th></th></tr>
+            </thead>
+            <tbody>${sessions || `<tr><td colspan="5">No sessions</td></tr>`}</tbody>
+          </table>
+        </div>
+        <form method="post" action="/auth/logout" class="table-actions">
           <button class="ghost" type="submit">Log out current session</button>
         </form>
       </section>
@@ -231,14 +268,16 @@ function spacesSection(
     .map(
       (s) => `
         <tr>
-          <td>${escapeHtml(s.name)}</td>
-          <td><code>${escapeHtml(s.id)}</code></td>
+          <td>${escapeHtml(spaceDisplayName(s))}</td>
+          <td class="space-id" title="${escapeHtml(s.id)}"><code>${escapeHtml(s.id)}</code></td>
           <td>${escapeHtml(s.status)}</td>
-          <td>
-            <form method="post" action="/api/spaces/${encodeURIComponent(s.id)}/leave">
+          <td class="space-actions">${
+            s.protected
+              ? `<span class="meta">Protected</span>`
+              : `<form method="post" action="/api/spaces/${encodeURIComponent(s.id)}/leave">
               <button class="ghost" type="submit">Leave</button>
-            </form>
-          </td>
+            </form>`
+          }</td>
         </tr>`,
     )
     .join("");

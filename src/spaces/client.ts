@@ -21,9 +21,11 @@ export async function listSpaces(
     : Array.isArray(body["data"])
       ? body["data"]
       : [];
+  const protectedIds = new Set(control.protectedSpaceIds ?? []);
   return list
     .map(mapSpace)
-    .filter((s): s is SpaceInfo => s !== null);
+    .filter((s): s is SpaceInfo => s !== null)
+    .map((s) => ({ ...s, protected: protectedIds.has(s.id) }));
 }
 
 export async function joinSpace(
@@ -126,10 +128,12 @@ function mapSpace(value: unknown): SpaceInfo | null {
   if (!id) {
     return null;
   }
+  const rawName = value["name"];
   return {
     id,
-    name: String(value["name"] ?? id),
-    status: String(value["status"] ?? "unknown"),
+    name: typeof rawName === "string" ? rawName : "",
+    status: String(value["status"] ?? value["state"] ?? "unknown"),
+    protected: false,
   };
 }
 

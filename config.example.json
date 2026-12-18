@@ -4,6 +4,7 @@
     "port": 8080
   },
   "publicBaseUrl": "https://mcp.example.com",
+  "resourceName": "Anytype MCP",
   "allowedOrigins": [
     "https://mcp.example.com"
   ],
@@ -27,7 +28,8 @@
       },
       "spaceControl": {
         "url": "http://space-helper-alessandro:8787",
-        "token": "REPLACE_ME_ALESSANDRO_HELPER_TOKEN"
+        "token": "REPLACE_ME_ALESSANDRO_HELPER_TOKEN",
+        "protectedSpaceIds": ["REPLACE_WITH_PERSONAL_SPACE_ID"]
       }
     },
     "valentina": {

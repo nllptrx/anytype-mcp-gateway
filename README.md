@@ -42,7 +42,7 @@ Implements [Streamable HTTP](https://modelcontextprotocol.io/specification/lates
 | `MCP-Protocol-Version` | Negotiated / validated (`2025-11-25`, `2025-03-26`, `2024-11-05`). Missing header defaults to `2025-03-26`. |
 | `Origin` | Present + not allowed → `403` (DNS-rebinding protection). |
 | Bearer | `Authorization: Bearer` required on `/mcp`. Missing/invalid/expired → `401` + `WWW-Authenticate: Bearer resource_metadata="..."`. |
-| RFC 9728 | `GET /.well-known/oauth-protected-resource` |
+| RFC 9728 | `GET /.well-known/oauth-protected-resource` (`resource_name` defaults to `Anytype MCP`; override with `resourceName` in config) |
 | RFC 8414 | `GET /.well-known/oauth-authorization-server` |
 | OAuth 2.1 | Authorization Code + PKCE S256 (`/authorize`, `/token` with `authorization_code` and `refresh_token`). Optional DCR at `POST /register`. |
 
@@ -105,7 +105,7 @@ After login, each user can set a **bot name** and **bot icon** (PNG/JPEG/WebP, s
 - `/data/profiles/<user>.json`
 - `/data/uploads/<user>-avatar.<ext>`
 
-API: `GET/PUT /api/bot-profile`, `POST/GET /api/bot-profile/icon`.
+API: `GET/PUT /api/bot-profile`, `GET/POST/DELETE /api/bot-profile/icon` (HTML reset: `POST /api/bot-profile/icon/reset`). `GET` always returns an image: the uploaded file, or a default SVG placeholder when none is set.
 
 The name is reflected in the dashboard and in MCP `initialize` `serverInfo`. The gateway **attempts** to PATCH/PUT common Anytype account endpoints; the local HTTP API typically does **not** expose bot name/avatar mutation. That failure is non-fatal. The UI and this README state clearly that the profile is stored in the gateway.
 
@@ -118,9 +118,9 @@ The dashboard **Spaces** section lists the user's Anytype spaces and accepts an 
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/spaces` | List spaces for the authenticated user. |
+| `GET /api/spaces` | List spaces for the authenticated user (`protected: true` when `id` is in `spaceControl.protectedSpaceIds`). |
 | `POST /api/spaces/join` | Join via invite link (strict server-side validation). |
-| `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. |
+| `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. Protected ids return `400` (`Personal space cannot be left`). |
 
 Malformed links (shell metacharacters, wrong scheme, short cid/key) return `400`. Invite keys are **never** written to the audit log.
 
@@ -188,6 +188,7 @@ Neutral geometry inspired by a warm, quiet workspace aesthetic — **not** Anyty
 | --- | --- |
 | `assets/logo.svg` | README |
 | `public/assets/login-icon.svg` | `/login` and `/admin/login` |
+| `public/assets/bot-icon.svg` | Default bot avatar when no custom icon is uploaded |
 | `public/favicon.svg` | Vector favicon |
 | `public/favicon.png` | PNG fallback |
 | `public/favicon.ico` | ICO fallback |

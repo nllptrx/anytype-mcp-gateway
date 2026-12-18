@@ -23,6 +23,8 @@ export type UserBackendConfig = HttpBackendConfig | StdioBackendConfig;
 export type SpaceControlConfig = {
   url: string;
   token: string;
+  /** Space ids that cannot be left (typically the user's personal space). */
+  protectedSpaceIds?: string[];
 };
 
 export type UserConfig = {
@@ -37,6 +39,7 @@ export type SpaceInfo = {
   id: string;
   name: string;
   status: string;
+  protected: boolean;
 };
 
 export type SpaceJoinResult = {
@@ -56,6 +59,8 @@ export type AppConfig = {
     port: number;
   };
   publicBaseUrl: string;
+  /** RFC 9728 resource_name advertised to MCP clients. */
+  resourceName: string;
   allowedOrigins: string[];
   dataDir: string;
   auditLogPath: string;

@@ -1,5 +1,5 @@
 import { hashApiToken, pkceS256, randomToken, safeEqualString } from "./crypto.js";
-import { issuerUrl, resourceUrl } from "./config.js";
+import { DEFAULT_RESOURCE_NAME, issuerUrl, resourceUrl } from "./config.js";
 import type { AppConfig } from "./types.js";
 import type { Store } from "./store.js";
 import { issueSessionTokens } from "./auth/tokens.js";
@@ -8,6 +8,7 @@ export function protectedResourceMetadata(config: AppConfig): Record<string, unk
   const resource = resourceUrl(config);
   return {
     resource,
+    resource_name: resourceName(config),
     authorization_servers: [issuerUrl(config)],
     bearer_methods_supported: ["header"],
     scopes_supported: ["mcp"],
@@ -39,10 +40,15 @@ export function authorizationServerMetadata(
   };
 }
 
+export function resourceName(config: AppConfig): string {
+  return config.resourceName?.trim() || DEFAULT_RESOURCE_NAME;
+}
+
 export function wwwAuthenticate(config: AppConfig, error?: string): string {
   const metadata = `${config.publicBaseUrl}/.well-known/oauth-protected-resource`;
+  const realm = resourceName(config).replaceAll(/["\\]/g, "");
   const parts = [
-    `Bearer realm="MCP"`,
+    `Bearer realm="${realm}"`,
     `resource_metadata="${metadata}"`,
     `scope="mcp"`,
   ];

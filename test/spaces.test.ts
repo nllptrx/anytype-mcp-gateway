@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { after, before, describe, it } from "node:test";
+import { USER_COOKIE } from "../src/http/cookies.js";
 import { parseInviteLink } from "../src/spaces/invite.js";
-import { login, startTestEnv, type TestEnv } from "./helpers.js";
+import { spaceDisplayName } from "../src/ui/html.js";
+import { cookieFrom, login, startTestEnv, type TestEnv } from "./helpers.js";
+import { parseList } from "../space-helper/server.mjs";
 
 const HTTPS_INVITE = "https://invite.example.com/bafyreiabcdefgxyz#secretKeyValue99";
 const ANYTYPE_INVITE = "anytype://invite/?cid=bafyreiabcdefgxyz&key=secretKeyValue99";
 const INVITE_KEY = "secretKeyValue99";
 
-describe("spaces", () => {
+describe("spaces", { concurrency: false }, () => {
   let env: TestEnv;
   before(async () => {
     env = await startTestEnv();
@@ -85,16 +88,103 @@ describe("spaces", () => {
     }
   });
 
+  it("marks protected spaces and rejects leaving them", async () => {
+    const a = await login(env, "alessandro");
+    const listed = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
+    const body = (await listed.json()) as {
+      spaces: Array<{ id: string; name: string; protected: boolean }>;
+    };
+    const home = body.spaces.find((s) => s.id === "alessandro-home");
+    const unnamed = body.spaces.find((s) => s.id === "alessandro-unnamed");
+    assert.equal(home?.protected, true);
+    assert.equal(unnamed?.protected, false);
+    assert.equal(unnamed?.name, "");
+
+    const leave = await fetch(`${env.url}/api/spaces/alessandro-home`, {
+      method: "DELETE",
+      headers: a.headers,
+    });
+    assert.equal(leave.status, 400);
+    const err = (await leave.json()) as { error: string; error_description: string };
+    assert.equal(err.error, "protected_space");
+    assert.match(err.error_description, /Personal space cannot be left/);
+
+    const still = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
+    const stillBody = (await still.json()) as { spaces: Array<{ id: string }> };
+    assert.ok(stillBody.spaces.some((s) => s.id === "alessandro-home"));
+  });
+
+  it("renders unnamed/protected labels and does not offer Leave on protected spaces", async () => {
+    const loginRes = await fetch(`${env.url}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        username: "alessandro",
+        password: env.passwords.alessandro,
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = cookieFrom(loginRes, USER_COOKIE);
+    assert.ok(cookie);
+    const dash = await fetch(`${env.url}/`, { headers: { cookie } });
+    const html = await dash.text();
+    assert.match(html, /Personal space/);
+    assert.match(html, /Unnamed space/);
+    assert.match(html, />Protected</);
+    assert.match(html, /class="space-id"/);
+    assert.match(html, /class="table-actions"/);
+    assert.equal(html.includes(`action="/api/spaces/alessandro-home/leave"`), false);
+    assert.ok(html.includes(`action="/api/spaces/alessandro-unnamed/leave"`));
+  });
+
   it("leaves a space", async () => {
     const a = await login(env, "alessandro");
-    const res = await fetch(`${env.url}/api/spaces/alessandro-home`, {
+    const res = await fetch(`${env.url}/api/spaces/alessandro-unnamed`, {
       method: "DELETE",
       headers: a.headers,
     });
     assert.equal(res.status, 200);
     const listed = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
     const body = (await listed.json()) as { spaces: Array<{ id: string }> };
-    assert.ok(!body.spaces.some((s) => s.id === "alessandro-home"));
+    assert.ok(!body.spaces.some((s) => s.id === "alessandro-unnamed"));
+    assert.ok(body.spaces.some((s) => s.id === "alessandro-home"));
+  });
+
+  it("maps empty space names to Personal space or Unnamed space", () => {
+    assert.equal(
+      spaceDisplayName({ id: "abc", name: "", protected: true }),
+      "Personal space",
+    );
+    assert.equal(
+      spaceDisplayName({ id: "abc", name: "abc", protected: false }),
+      "Unnamed space",
+    );
+    assert.equal(
+      spaceDisplayName({ id: "abc", name: "Work", protected: false }),
+      "Work",
+    );
+  });
+
+  it("parses anytype space list --json nested result.spaces", () => {
+    const parsed = parseList(
+      JSON.stringify({
+        schema_version: 1,
+        state: "ok",
+        result: {
+          account_id: "acc",
+          spaces: [
+            { id: "bafyreiabcdefghijk", name: "", state: "Ok" },
+            { id: "bafyreisecondspace", name: "Team", state: "Active" },
+          ],
+        },
+      }),
+    );
+    assert.deepEqual(parsed, [
+      { id: "bafyreiabcdefghijk", name: "", status: "Ok" },
+      { id: "bafyreisecondspace", name: "Team", status: "Active" },
+    ]);
+    const top = parseList(JSON.stringify({ spaces: [{ id: "x", name: "Y", status: "ok" }] }));
+    assert.deepEqual(top, [{ id: "x", name: "Y", status: "ok" }]);
   });
 
   it("records join/leave in the audit log without invite keys", async () => {
