@@ -26,6 +26,8 @@ export type MockMcpProfile = {
   iconBytes?: Buffer;
   iconMime?: string;
   fail?: boolean;
+  /** Mimic real anytype-mcp: API-download-file saves to disk and returns only a path. */
+  downloadReturnsPath?: boolean;
 };
 
 export type MockMcp = {
@@ -54,6 +56,10 @@ export type MockHelper = {
   joinMode: "ok" | "drop";
   leaveMode: "ok" | "drop";
   lastJoin?: string;
+  /** Files served at GET /files/{space}/{file}: key `${space}/${file}`. */
+  files: Map<string, { data: Buffer; mime: string }>;
+  fileRequests: string[];
+  fileMode: "ok" | "error";
   close: () => Promise<void>;
 };
 
@@ -192,6 +198,22 @@ function handleMockMcpMessage(
         };
       }
     }
+    if (
+      (name === "API-download-file" || name === "download-file") &&
+      state.profile?.downloadReturnsPath
+    ) {
+      const meta = {
+        path: "/tmp/anytype-mcp-download-abc123/download",
+        filename: "download",
+        media_type: state.profile.iconMime ?? "image/png",
+        size: state.profile.iconBytes?.length ?? 0,
+      };
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: JSON.stringify(meta) }] },
+      };
+    }
     if (name === "API-download-file" || name === "download-file") {
       if (state.profile?.iconBytes) {
         const mime = state.profile.iconMime ?? "image/png";
@@ -316,6 +338,9 @@ export function startMockHelper(label: string): Promise<MockHelper> {
     listMode: "ok",
     joinMode: "ok",
     leaveMode: "ok",
+    files: new Map(),
+    fileRequests: [],
+    fileMode: "ok",
     close: async () => undefined,
   };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -332,6 +357,19 @@ export function startMockHelper(label: string): Promise<MockHelper> {
       const auth = req.headers.authorization ?? "";
       if (auth !== `Bearer ${token}`) {
         send(401, { error: "unauthorized" });
+        return;
+      }
+      const fileMatch = /^\/files\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && fileMatch) {
+        const key = `${decodeURIComponent(fileMatch[1] ?? "")}/${decodeURIComponent(fileMatch[2] ?? "")}`;
+        helper.fileRequests.push(key);
+        const file = helper.files.get(key);
+        if (helper.fileMode === "error" || !file) {
+          send(helper.fileMode === "error" ? 502 : 404, { error: "file_unavailable" });
+          return;
+        }
+        res.writeHead(200, { "content-type": file.mime, "content-length": String(file.data.length) });
+        res.end(file.data);
         return;
       }
       if (req.method === "GET" && url.pathname === "/spaces") {

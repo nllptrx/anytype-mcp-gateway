@@ -102,7 +102,7 @@ Optional long-lived API tokens are stored as `sha256$...` hashes in `users.<id>.
 
 ## Bot profile
 
-After login, the dashboard header, Bot profile card, and MCP `initialize` `serverInfo` default to the **live Anytype account** (read-only): `name || global_name` and avatar, fetched from the user's upstream MCP (`users.<id>.upstreamUrl`, or `backend.url` when the backend is Streamable HTTP) via `initialize` + `tools/call` `API-get-member-me`. If `icon_image` is a file id, the gateway also tries `API-download-file`. Upstream calls use a short timeout (~3s) and an in-memory cache (5 minutes on success, 60 seconds on failure) so page loads stay fast. If Anytype is unreachable, the UI falls back to the configured `displayName` / placeholder SVG and never fails the page.
+After login, the dashboard header, Bot profile card, and MCP `initialize` `serverInfo` default to the **live Anytype account** (read-only): `name || global_name` and avatar, fetched from the user's upstream MCP (`users.<id>.upstreamUrl`, or `backend.url` when the backend is Streamable HTTP) via `initialize` + `tools/call` `API-get-member-me`. If `icon_image` is a file id, the gateway first asks the user's `space-helper` (`GET /files/{space_id}/{file_id}`), which streams the bytes from the local Anytype API v2 (`GET /v2/spaces/{space_id}/files/{file_id}/content`) using `ANYTYPE_API_KEY` (optional `ANYTYPE_API_BASE_URL`, default `http://127.0.0.1:31012`) configured on the helper. Only `image/*` responses up to 5 MiB are accepted. If the helper is unavailable, the gateway falls back to `API-download-file`. Upstream calls use a short timeout (~3s) and an in-memory cache (5 minutes on success, 60 seconds on failure) so page loads stay fast. If Anytype is unreachable, the UI falls back to the configured `displayName` / placeholder SVG and never fails the page.
 
 Users can still set a **local override** name and icon (PNG/JPEG/WebP, size-capped). Local values win until "Reset to default". Persisted as:
 
@@ -137,6 +137,7 @@ Each user maps to an optional `spaceControl` (or `spaceControlUrl` + `spaceContr
 1. Checks a Bearer token
 2. Validates the invite URL
 3. Runs `execFile(anytype, ['space', 'list'|'join'|'leave', ...])` — **array args, never a shell**
+4. Serves avatar/file images via `GET /files/{space_id}/{file_id}` when `ANYTYPE_API_KEY` is set on the helper
 
 Do not publish helper ports. Do not mount Docker sockets. Helpers talk to `anytype` on the private compose network.
 

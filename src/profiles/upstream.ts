@@ -170,6 +170,14 @@ export async function fetchLiveAccount(
       if (/^https?:\/\//i.test(fileRef)) {
         icon = await fetchImageUrl(fileRef, signal);
       } else if (spaceId) {
+        // Preferred: the per-user space-helper streams the bytes from the local
+        // Anytype API (GET /v2/spaces/{space}/files/{file}/content).
+        icon = await fetchIconViaSpaceHelper(user, spaceId, fileRef, signal);
+      }
+      if (!icon && !/^https?:\/\//i.test(fileRef) && spaceId) {
+        // Fallback: API-download-file. Current anytype-mcp saves the file inside
+        // its own container and returns only a local path, so this only yields
+        // an image when the server inlines the bytes.
         const downloaded = await mcpRpc(
           backend,
           {
@@ -514,6 +522,97 @@ function detectLiveImage(
   return null;
 }
 
+export const LIVE_ICON_MAX_BYTES = 5 * 1024 * 1024;
+const FILE_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
+
+/** Read a response body with a hard byte cap. Returns null if it exceeds the cap. */
+async function readCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const declared = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => undefined);
+    return null;
+  }
+  if (!res.body) {
+    return Buffer.alloc(0);
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  const reader = res.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(Buffer.from(value));
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Validate fetched avatar bytes: the declared content-type must be image/*
+ * (or absent/octet-stream, in which case the magic bytes decide), the payload
+ * must be within the size cap, and the bytes must look like a supported image.
+ */
+export function validateLiveIcon(
+  data: Buffer,
+  contentType: string | null | undefined,
+): LiveAccount["icon"] {
+  if (data.length === 0 || data.length > LIVE_ICON_MAX_BYTES) {
+    return null;
+  }
+  const mime = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (mime && !mime.startsWith("image/") && mime !== "application/octet-stream") {
+    return null;
+  }
+  const detected = detectLiveImage(data, mime || undefined);
+  if (!detected || !detected.mime.startsWith("image/")) {
+    return null;
+  }
+  return detected;
+}
+
+async function fetchIconViaSpaceHelper(
+  user: UserConfig,
+  spaceId: string,
+  fileId: string,
+  signal: AbortSignal,
+): Promise<LiveAccount["icon"]> {
+  const control = user.spaceControl;
+  if (!control?.url || !control.token) {
+    return null;
+  }
+  if (!FILE_REF.test(spaceId) || !FILE_REF.test(fileId)) {
+    return null;
+  }
+  try {
+    const base = control.url.replace(/\/+$/, "");
+    const res = await fetch(
+      `${base}/files/${encodeURIComponent(spaceId)}/${encodeURIComponent(fileId)}`,
+      {
+        headers: { authorization: `Bearer ${control.token}` },
+        redirect: "error",
+        signal,
+      },
+    );
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const data = await readCapped(res, LIVE_ICON_MAX_BYTES);
+    if (!data) {
+      return null;
+    }
+    return validateLiveIcon(data, res.headers.get("content-type"));
+  } catch {
+    return null;
+  }
+}
+
 async function fetchImageUrl(
   url: string,
   signal: AbortSignal,
@@ -523,8 +622,11 @@ async function fetchImageUrl(
     if (!res.ok) {
       return null;
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    return detectLiveImage(buf, res.headers.get("content-type") ?? undefined);
+    const buf = await readCapped(res, LIVE_ICON_MAX_BYTES);
+    if (!buf) {
+      return null;
+    }
+    return validateLiveIcon(buf, res.headers.get("content-type"));
   } catch {
     return null;
   }

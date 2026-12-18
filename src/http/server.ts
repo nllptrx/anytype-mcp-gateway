@@ -310,10 +310,16 @@ async function handle(
 }
 
 async function handleMcp(ctx: Ctx): Promise<void> {
-  const principal = await requireUser(ctx, { bearerOnly: true, json: true });
-  if (!principal) {
+  // Authenticate here (instead of requireUser) so a 401 is audited before the
+  // response is sent and clients/tests never observe the response first.
+  const token = parseBearer(ctx.req);
+  const resolved = token ? resolveBearer(ctx.store, ctx.config, token) : "invalid";
+  if (!token || resolved === "invalid" || resolved === "expired") {
+    await auditMcpAuthFailure(ctx);
+    unauthorized(ctx, token ? "invalid_token" : "missing_token");
     return;
   }
+  const principal = resolved;
   const method = ctx.req.method ?? "GET";
   if (method === "POST") {
     const body = await readBody(ctx.req, ctx.config.maxJsonBodyBytes).catch(bodyError(ctx.res));
@@ -1276,6 +1282,58 @@ function unauthorized(ctx: Ctx, error: string): void {
     "www-authenticate": wwwAuthenticate(ctx.config, error),
   });
   ctx.res.end(JSON.stringify({ error: "unauthorized", error_description: error }));
+}
+
+type McpAuthFailureReason =
+  | "missing_token"
+  | "invalid_scheme"
+  | "invalid_token"
+  | "expired_token";
+
+/**
+ * Record a 401 on /mcp with non-secret diagnostics only: never the token,
+ * a prefix of it, or a hash of it.
+ */
+async function auditMcpAuthFailure(ctx: Ctx): Promise<void> {
+  const raw = header(ctx.req, "authorization");
+  const present = typeof raw === "string" && raw.trim().length > 0;
+  let scheme: "none" | "Bearer" | "other" = "none";
+  if (present) {
+    scheme = /^Bearer(\s|$)/i.test(raw.trim()) ? "Bearer" : "other";
+  }
+  const token = parseBearer(ctx.req);
+  let reason: McpAuthFailureReason;
+  if (!present) {
+    reason = "missing_token";
+  } else if (!token) {
+    reason = scheme === "Bearer" ? "missing_token" : "invalid_scheme";
+  } else {
+    const resolved = resolveBearer(ctx.store, ctx.config, token);
+    reason = resolved === "expired" ? "expired_token" : "invalid_token";
+  }
+  const ua = header(ctx.req, "user-agent");
+  const mcpSession = header(ctx.req, "mcp-session-id");
+  try {
+    await ctx.audit.record({
+      ts: Date.now(),
+      userId: null,
+      type: "mcp.auth_failed",
+      actionClass: "auth",
+      method: ctx.req.method ?? null,
+      status: "401",
+      ip: ctx.ip,
+      detail: JSON.stringify({
+        reason,
+        http_method: ctx.req.method ?? null,
+        auth_header_present: present,
+        auth_scheme: scheme,
+        user_agent: typeof ua === "string" ? ua.slice(0, 200) : null,
+        mcp_session_id_present: typeof mcpSession === "string" && mcpSession.length > 0,
+      }),
+    });
+  } catch {
+    /* auditing must never break the 401 response */
+  }
 }
 
 function parseBearer(req: IncomingMessage): string | null {
