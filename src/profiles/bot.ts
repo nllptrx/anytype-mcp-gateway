@@ -2,6 +2,11 @@ import { readFile, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { AppConfig, BotProfile, UserBackendConfig } from "../types.js";
 import { ensureDir, isObject, writeFileAtomic } from "../util.js";
+import {
+  emptyLiveAccount,
+  LiveAccountCache,
+  type LiveAccount,
+} from "./upstream.js";
 
 export const DEFAULT_BOT_ICON_PATH = "/assets/bot-icon.svg";
 export const DEFAULT_BOT_ICON_MIME = "image/svg+xml";
@@ -38,10 +43,21 @@ const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 const JPEG = Buffer.from([0xff, 0xd8, 0xff]);
 const WEBP = Buffer.from("WEBP");
 
+type StoredBotProfile = {
+  userId: string;
+  name: string;
+  nameCustom: boolean;
+  iconRelativePath: string | null;
+  iconMime: string | null;
+  updatedAt: number;
+  anytypeSync: BotProfile["anytypeSync"];
+};
+
 export class BotProfileStore {
   constructor(
     private readonly dataDir: string,
     private readonly config: AppConfig,
+    readonly live = new LiveAccountCache(),
   ) {}
 
   private profilesDir(): string {
@@ -56,15 +72,22 @@ export class BotProfileStore {
     return join(this.profilesDir(), `${userId}.json`);
   }
 
-  async get(userId: string): Promise<BotProfile> {
+  private fallbackName(userId: string): string {
+    return this.config.users[userId]?.displayName ?? userId;
+  }
+
+  private async loadStored(userId: string): Promise<StoredBotProfile> {
     const path = this.profilePath(userId);
     try {
       const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
       if (isObject(raw) && typeof raw["name"] === "string") {
         const sync = isObject(raw["anytypeSync"]) ? raw["anytypeSync"] : {};
+        const nameCustom =
+          typeof raw["nameCustom"] === "boolean" ? raw["nameCustom"] : true;
         return {
           userId,
           name: raw["name"],
+          nameCustom,
           iconRelativePath:
             typeof raw["iconRelativePath"] === "string"
               ? raw["iconRelativePath"]
@@ -85,10 +108,10 @@ export class BotProfileStore {
     } catch {
       /* missing or invalid */
     }
-    const display = this.config.users[userId]?.displayName ?? userId;
     return {
       userId,
-      name: display,
+      name: this.fallbackName(userId),
+      nameCustom: false,
       iconRelativePath: null,
       iconMime: null,
       updatedAt: 0,
@@ -100,20 +123,49 @@ export class BotProfileStore {
     };
   }
 
+  async get(userId: string): Promise<BotProfile> {
+    return this.resolve(userId);
+  }
+
+  async resolve(userId: string): Promise<BotProfile> {
+    const stored = await this.loadStored(userId);
+    const user = this.config.users[userId];
+    const needLive = !stored.nameCustom || !stored.iconRelativePath;
+    const live =
+      needLive && user
+        ? await this.live.get(userId, user)
+        : emptyLiveAccount();
+    return mergeProfile(stored, live, this.fallbackName(userId));
+  }
+
   async setName(userId: string, name: string): Promise<BotProfile> {
     const trimmed = name.trim();
     if (trimmed.length < 1 || trimmed.length > 80) {
       throw new Error("bot name must be 1-80 characters");
     }
-    const current = await this.get(userId);
-    const next: BotProfile = {
+    const current = await this.loadStored(userId);
+    const next: StoredBotProfile = {
       ...current,
       name: trimmed,
+      nameCustom: true,
       updatedAt: Date.now(),
     };
     next.anytypeSync = await syncToAnytype(this.config.users[userId]?.backend, next);
     await this.save(next);
-    return next;
+    return this.resolve(userId);
+  }
+
+  async clearName(userId: string): Promise<BotProfile> {
+    const current = await this.loadStored(userId);
+    const next: StoredBotProfile = {
+      ...current,
+      nameCustom: false,
+      name: this.fallbackName(userId),
+      updatedAt: Date.now(),
+    };
+    next.anytypeSync = await syncToAnytype(this.config.users[userId]?.backend, next);
+    await this.save(next);
+    return this.resolve(userId);
   }
 
   async setIcon(
@@ -126,7 +178,7 @@ export class BotProfileStore {
       throw new Error("icon must be a PNG, JPEG, or WebP image");
     }
     await ensureDir(this.uploadsDir(), 0o700);
-    const current = await this.get(userId);
+    const current = await this.loadStored(userId);
     if (current.iconRelativePath) {
       const prev = resolve(this.dataDir, current.iconRelativePath);
       if (prev.startsWith(resolve(this.dataDir))) {
@@ -135,7 +187,7 @@ export class BotProfileStore {
     }
     const relative = join("uploads", `${userId}-avatar${detected.ext}`);
     await writeFileAtomic(join(this.dataDir, relative), data, 0o600);
-    const next: BotProfile = {
+    const next: StoredBotProfile = {
       ...current,
       iconRelativePath: relative,
       iconMime: detected.mime,
@@ -143,35 +195,44 @@ export class BotProfileStore {
     };
     next.anytypeSync = await syncToAnytype(this.config.users[userId]?.backend, next);
     await this.save(next);
-    return next;
+    return this.resolve(userId);
   }
 
-  async readIcon(userId: string): Promise<{ data: Buffer; mime: string } | null> {
-    const profile = await this.get(userId);
-    if (!profile.iconRelativePath || !profile.iconMime) {
+  async readLocalIcon(userId: string): Promise<{ data: Buffer; mime: string } | null> {
+    const stored = await this.loadStored(userId);
+    if (!stored.iconRelativePath || !stored.iconMime) {
       return null;
     }
-    const abs = resolve(this.dataDir, profile.iconRelativePath);
+    const abs = resolve(this.dataDir, stored.iconRelativePath);
     if (!abs.startsWith(resolve(this.dataDir))) {
       return null;
     }
     try {
       const data = await readFile(abs);
-      return { data, mime: profile.iconMime };
+      return { data, mime: stored.iconMime };
     } catch {
       return null;
     }
   }
 
+  async readIcon(userId: string): Promise<{ data: Buffer; mime: string } | null> {
+    const local = await this.readLocalIcon(userId);
+    if (local) {
+      return local;
+    }
+    const live = await this.live.get(userId, this.config.users[userId]);
+    return live.icon;
+  }
+
   async clearIcon(userId: string): Promise<BotProfile> {
-    const current = await this.get(userId);
+    const current = await this.loadStored(userId);
     if (current.iconRelativePath) {
       const prev = resolve(this.dataDir, current.iconRelativePath);
       if (prev.startsWith(resolve(this.dataDir))) {
         await unlink(prev).catch(() => undefined);
       }
     }
-    const next: BotProfile = {
+    const next: StoredBotProfile = {
       ...current,
       iconRelativePath: null,
       iconMime: null,
@@ -179,16 +240,17 @@ export class BotProfileStore {
     };
     next.anytypeSync = await syncToAnytype(this.config.users[userId]?.backend, next);
     await this.save(next);
-    return next;
+    return this.resolve(userId);
   }
 
-  private async save(profile: BotProfile): Promise<void> {
+  private async save(profile: StoredBotProfile): Promise<void> {
     await ensureDir(this.profilesDir(), 0o700);
     await writeFileAtomic(
       this.profilePath(profile.userId),
       JSON.stringify(
         {
           name: profile.name,
+          nameCustom: profile.nameCustom,
           iconRelativePath: profile.iconRelativePath,
           iconMime: profile.iconMime,
           updatedAt: profile.updatedAt,
@@ -200,6 +262,35 @@ export class BotProfileStore {
       0o600,
     );
   }
+}
+
+export function mergeProfile(
+  stored: {
+    userId: string;
+    name: string;
+    nameCustom: boolean;
+    iconRelativePath: string | null;
+    iconMime: string | null;
+    updatedAt: number;
+    anytypeSync: BotProfile["anytypeSync"];
+  },
+  live: LiveAccount,
+  fallbackName: string,
+): BotProfile {
+  const liveName = live.name?.trim() || null;
+  const name = stored.nameCustom ? stored.name : (liveName ?? fallbackName);
+  const hasUpload = Boolean(stored.iconRelativePath);
+  return {
+    userId: stored.userId,
+    name,
+    nameCustom: stored.nameCustom,
+    nameSource: stored.nameCustom ? "custom" : liveName ? "anytype" : "default",
+    iconRelativePath: stored.iconRelativePath,
+    iconMime: stored.iconMime,
+    iconSource: hasUpload ? "upload" : live.icon ? "anytype" : "default",
+    updatedAt: stored.updatedAt || live.fetchedAt || 0,
+    anytypeSync: stored.anytypeSync,
+  };
 }
 
 export function detectImage(
@@ -226,12 +317,12 @@ export function detectImage(
 }
 
 function defaultSyncNote(): string {
-  return "Stored locally in the gateway. Anytype's local HTTP API does not expose bot profile name/avatar mutation; the name and icon are reflected across the gateway UI and MCP initialize metadata.";
+  return "Name and icon default to your Anytype account (read-only). Custom overrides are stored in the gateway. Anytype's local HTTP API typically does not expose profile mutation.";
 }
 
 export async function syncToAnytype(
   backend: UserBackendConfig | undefined,
-  profile: BotProfile,
+  profile: { name: string },
 ): Promise<BotProfile["anytypeSync"]> {
   const note = defaultSyncNote();
   if (!backend) {

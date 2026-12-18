@@ -3,6 +3,13 @@ import { readFile } from "node:fs/promises";
 import { after, before, describe, it } from "node:test";
 import { USER_COOKIE } from "../src/http/cookies.js";
 import { parseInviteLink } from "../src/spaces/invite.js";
+import {
+  friendlySpaceActionError,
+  SPACE_SERVICE_UNAVAILABLE,
+  SPACES_EMPTY,
+  SPACES_UNAVAILABLE,
+  spacesListEmptyMessage,
+} from "../src/spaces/messages.js";
 import { spaceDisplayName } from "../src/ui/html.js";
 import { cookieFrom, login, startTestEnv, type TestEnv } from "./helpers.js";
 import { parseList } from "../space-helper/server.mjs";
@@ -207,5 +214,101 @@ describe("spaces", { concurrency: false }, () => {
     assert.doesNotMatch(jsonl, new RegExp(INVITE_KEY));
     assert.doesNotMatch(jsonl, /alessandro-pass/);
     assert.doesNotMatch(jsonl, /Bearer /);
+  });
+
+  it("maps empty and transient helper failures to friendly list copy", () => {
+    assert.equal(spacesListEmptyMessage(null), SPACES_EMPTY);
+    assert.equal(spacesListEmptyMessage("fetch failed"), SPACES_UNAVAILABLE);
+    assert.equal(
+      spacesListEmptyMessage("space helper unreachable: fetch failed"),
+      SPACES_UNAVAILABLE,
+    );
+    assert.equal(friendlySpaceActionError("fetch failed"), SPACE_SERVICE_UNAVAILABLE);
+    assert.equal(
+      friendlySpaceActionError("space helper unreachable: fetch failed"),
+      SPACE_SERVICE_UNAVAILABLE,
+    );
+    assert.equal(friendlySpaceActionError("Personal space cannot be left"), "Personal space cannot be left");
+  });
+
+  it("returns No spaces available instead of fetch failed when the helper is empty", async () => {
+    env.helperA.listMode = "empty";
+    try {
+      const a = await login(env, "alessandro");
+      const res = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { spaces: unknown[]; message?: string };
+      assert.deepEqual(body.spaces, []);
+      assert.equal(body.message, SPACES_EMPTY);
+      assert.equal(JSON.stringify(body).includes("fetch failed"), false);
+
+      const loginRes = await fetch(`${env.url}/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "alessandro",
+          password: env.passwords.alessandro,
+        }),
+      });
+      const cookie = cookieFrom(loginRes, USER_COOKIE);
+      assert.ok(cookie);
+      const page = await fetch(`${env.url}/spaces`, { headers: { cookie } });
+      const html = await page.text();
+      assert.match(html, /No spaces available/);
+      assert.doesNotMatch(html, /fetch failed/);
+      assert.doesNotMatch(html, /class="flash error"/);
+    } finally {
+      env.helperA.listMode = "ok";
+    }
+  });
+
+  it("returns a friendly empty state when the space helper is unreachable", async () => {
+    env.helperA.listMode = "drop";
+    try {
+      const a = await login(env, "alessandro");
+      const res = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { spaces: unknown[]; message?: string };
+      assert.deepEqual(body.spaces, []);
+      assert.equal(body.message, SPACES_UNAVAILABLE);
+      assert.equal(JSON.stringify(body).toLowerCase().includes("fetch failed"), false);
+
+      const loginRes = await fetch(`${env.url}/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "alessandro",
+          password: env.passwords.alessandro,
+        }),
+      });
+      const cookie = cookieFrom(loginRes, USER_COOKIE);
+      assert.ok(cookie);
+      const page = await fetch(`${env.url}/`, { headers: { cookie } });
+      const html = await page.text();
+      assert.match(html, /No spaces available right now/);
+      assert.doesNotMatch(html, /fetch failed/);
+      assert.doesNotMatch(html, /class="flash error"/);
+    } finally {
+      env.helperA.listMode = "ok";
+    }
+  });
+
+  it("sanitizes fetch failed on Join while keeping the action error", async () => {
+    env.helperA.joinMode = "drop";
+    try {
+      const a = await login(env, "alessandro");
+      const res = await fetch(`${env.url}/api/spaces/join`, {
+        method: "POST",
+        headers: a.headers,
+        body: JSON.stringify({ invite: HTTPS_INVITE }),
+      });
+      assert.equal(res.status, 503);
+      const body = (await res.json()) as { error: string; error_description: string };
+      assert.equal(body.error, "space_helper_error");
+      assert.equal(body.error_description, SPACE_SERVICE_UNAVAILABLE);
+      assert.equal(body.error_description.includes("fetch failed"), false);
+    } finally {
+      env.helperA.joinMode = "ok";
+    }
   });
 });

@@ -31,6 +31,10 @@ import {
 } from "../spaces/client.js";
 import { assertSpaceId, InviteParseError } from "../spaces/invite.js";
 import {
+  friendlySpaceActionError,
+  spacesListEmptyMessage,
+} from "../spaces/messages.js";
+import {
   adminEventsPage,
   authorizePage,
   dashboardPage,
@@ -242,6 +246,10 @@ async function handle(
     await handlePutProfile(ctx);
     return;
   }
+  if (path === "/api/bot-profile/reset-name" && method === "POST") {
+    await handleResetName(ctx);
+    return;
+  }
   if (path === "/api/bot-profile/icon" && method === "GET") {
     await handleGetIcon(ctx);
     return;
@@ -293,7 +301,7 @@ async function handle(
     return;
   }
 
-  if (path === "/" && method === "GET") {
+  if ((path === "/" || path === "/spaces") && method === "GET") {
     await handleHome(ctx);
     return;
   }
@@ -741,10 +749,17 @@ async function handleListSpaces(ctx: Ctx): Promise<void> {
   }
   try {
     const spaces = await listSpaces(control);
-    json(ctx.res, 200, { configured: true, spaces });
+    json(ctx.res, 200, {
+      configured: true,
+      spaces,
+      ...(spaces.length === 0 ? { message: spacesListEmptyMessage(null) } : {}),
+    });
   } catch (err) {
-    const status = err instanceof SpaceControlError ? err.status : 502;
-    json(ctx.res, status, { error: "space_helper_error", error_description: (err as Error).message });
+    json(ctx.res, 200, {
+      configured: true,
+      spaces: [],
+      message: spacesListEmptyMessage((err as Error).message),
+    });
   }
 }
 
@@ -806,14 +821,15 @@ async function handleJoinSpace(ctx: Ctx): Promise<void> {
       ip: ctx.ip,
       detail: "join failed",
     });
+    const description = friendlySpaceActionError((err as Error).message);
     if (wantsJson(ctx) || header(ctx.req, "content-type")?.includes("application/json")) {
       json(ctx.res, status, {
         error: status === 400 ? "invalid_invite" : "space_helper_error",
-        error_description: (err as Error).message,
+        error_description: description,
       });
       return;
     }
-    redirect(ctx.res, `/?error=${encodeURIComponent((err as Error).message)}`);
+    redirect(ctx.res, `/?error=${encodeURIComponent(description)}`);
   }
 }
 
@@ -890,7 +906,7 @@ async function handleLeaveSpace(ctx: Ctx, spaceId: string): Promise<void> {
     });
     json(ctx.res, status, {
       error: status === 400 ? "invalid_space_id" : "space_helper_error",
-      error_description: (err as Error).message,
+      error_description: friendlySpaceActionError((err as Error).message),
     });
   }
 }
@@ -898,15 +914,27 @@ async function handleLeaveSpace(ctx: Ctx, spaceId: string): Promise<void> {
 async function loadSpaces(ctx: Ctx, userId: string) {
   const control = ctx.config.users[userId]?.spaceControl;
   if (!control) {
-    return { configured: false, items: [] as SpaceInfo[], error: null };
+    return {
+      configured: false,
+      items: [] as SpaceInfo[],
+      error: null,
+      emptyMessage: null as string | null,
+    };
   }
   try {
-    return { configured: true, items: await listSpaces(control), error: null };
+    const items = await listSpaces(control);
+    return {
+      configured: true,
+      items,
+      error: null,
+      emptyMessage: items.length === 0 ? spacesListEmptyMessage(null) : null,
+    };
   } catch (err) {
     return {
       configured: true,
-      items: [],
-      error: (err as Error).message,
+      items: [] as SpaceInfo[],
+      error: null,
+      emptyMessage: spacesListEmptyMessage((err as Error).message),
     };
   }
 }
@@ -1025,6 +1053,19 @@ async function handleClearIcon(ctx: Ctx): Promise<void> {
   }
   const profile = await ctx.profiles.clearIcon(principal.userId);
   if (wantsJson(ctx) || ctx.req.method === "DELETE") {
+    json(ctx.res, 200, serializeProfile(profile));
+    return;
+  }
+  redirect(ctx.res, "/");
+}
+
+async function handleResetName(ctx: Ctx): Promise<void> {
+  const principal = await requireUser(ctx, { json: wantsJson(ctx) });
+  if (!principal) {
+    return;
+  }
+  const profile = await ctx.profiles.clearName(principal.userId);
+  if (wantsJson(ctx) || header(ctx.req, "accept")?.includes("application/json")) {
     json(ctx.res, 200, serializeProfile(profile));
     return;
   }
@@ -1348,8 +1389,11 @@ function redirect(res: ServerResponse, location: string): void {
 function serializeProfile(profile: {
   userId: string;
   name: string;
+  nameCustom: boolean;
+  nameSource: string;
   iconRelativePath: string | null;
   iconMime: string | null;
+  iconSource: string;
   updatedAt: number;
   anytypeSync: { attempted: boolean; synced: boolean; note: string };
 }) {
@@ -1360,5 +1404,8 @@ function serializeProfile(profile: {
     icon_url: "/api/bot-profile/icon",
     updated_at: profile.updatedAt,
     anytype_sync: profile.anytypeSync,
+    name_custom: profile.nameCustom,
+    name_source: profile.nameSource,
+    icon_source: profile.iconSource,
   };
 }

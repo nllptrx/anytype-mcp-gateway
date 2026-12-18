@@ -140,9 +140,26 @@ function parseUser(id: string, value: unknown): UserConfig {
     passwordHash,
     apiTokenHashes,
     displayName: typeof value["displayName"] === "string" ? value["displayName"] : id,
+    upstreamUrl: parseUpstreamUrl(id, value["upstreamUrl"]),
     backend: parseBackend(id, value["backend"]),
     spaceControl: parseSpaceControl(id, value),
   };
+}
+
+function parseUpstreamUrl(id: string, value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) {
+    return undefined;
+  }
+  const url = value.trim();
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("not http(s)");
+    }
+  } catch {
+    throw new Error(`users.${id}.upstreamUrl must be an absolute http(s) URL`);
+  }
+  return url;
 }
 
 function parseSpaceControl(

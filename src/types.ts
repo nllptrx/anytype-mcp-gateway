@@ -31,6 +31,11 @@ export type UserConfig = {
   passwordHash: string;
   apiTokenHashes?: string[];
   displayName?: string;
+  /**
+   * Optional Streamable HTTP MCP URL used to read the live Anytype account
+   * profile. Defaults to `backend.url` when the backend is `http`.
+   */
+  upstreamUrl?: string;
   backend: UserBackendConfig;
   spaceControl?: SpaceControlConfig;
 };
@@ -127,11 +132,18 @@ export type IssuedTokens = {
   sessionId: string;
 };
 
+export type BotProfileNameSource = "custom" | "anytype" | "default";
+export type BotProfileIconSource = "upload" | "anytype" | "default";
+
 export type BotProfile = {
   userId: string;
   name: string;
+  /** True when the user saved a local name override in BotProfileStore. */
+  nameCustom: boolean;
+  nameSource: BotProfileNameSource;
   iconRelativePath: string | null;
   iconMime: string | null;
+  iconSource: BotProfileIconSource;
   updatedAt: number;
   anytypeSync: {
     attempted: boolean;
