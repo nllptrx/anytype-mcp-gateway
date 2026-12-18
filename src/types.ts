@@ -56,6 +56,8 @@ export type AppConfig = {
     port: number;
   };
   publicBaseUrl: string;
+  /** RFC 9728 resource_name advertised to MCP clients. */
+  resourceName: string;
   allowedOrigins: string[];
   dataDir: string;
   auditLogPath: string;

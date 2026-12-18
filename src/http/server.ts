@@ -22,7 +22,7 @@ import {
   registerClient,
   wwwAuthenticate,
 } from "../oauth.js";
-import { BotProfileStore } from "../profiles/bot.js";
+import { BotProfileStore, defaultBotIcon } from "../profiles/bot.js";
 import {
   joinSpace,
   leaveSpace,
@@ -247,6 +247,14 @@ async function handle(
   }
   if (path === "/api/bot-profile/icon" && method === "POST") {
     await handlePostIcon(ctx);
+    return;
+  }
+  if (path === "/api/bot-profile/icon" && method === "DELETE") {
+    await handleClearIcon(ctx);
+    return;
+  }
+  if (path === "/api/bot-profile/icon/reset" && method === "POST") {
+    await handleClearIcon(ctx);
     return;
   }
   if (path === "/api/spaces" && method === "GET") {
@@ -914,12 +922,9 @@ async function handleGetIcon(ctx: Ctx): Promise<void> {
   if (!principal) {
     return;
   }
-  const icon = await ctx.profiles.readIcon(principal.userId);
-  if (!icon) {
-    ctx.res.writeHead(404);
-    ctx.res.end();
-    return;
-  }
+  const icon =
+    (await ctx.profiles.readIcon(principal.userId)) ??
+    (await defaultBotIcon(PUBLIC_DIR));
   ctx.res.writeHead(200, {
     "content-type": icon.mime,
     "cache-control": "private, max-age=60",
@@ -962,6 +967,19 @@ async function handlePostIcon(ctx: Ctx): Promise<void> {
       error_description: (err as Error).message,
     });
   }
+}
+
+async function handleClearIcon(ctx: Ctx): Promise<void> {
+  const principal = await requireUser(ctx, { json: wantsJson(ctx) });
+  if (!principal) {
+    return;
+  }
+  const profile = await ctx.profiles.clearIcon(principal.userId);
+  if (wantsJson(ctx) || ctx.req.method === "DELETE") {
+    json(ctx.res, 200, serializeProfile(profile));
+    return;
+  }
+  redirect(ctx.res, "/");
 }
 
 async function handleAdminLogin(ctx: Ctx): Promise<void> {
@@ -1286,7 +1304,7 @@ function serializeProfile(profile: {
     user: profile.userId,
     name: profile.name,
     has_icon: Boolean(profile.iconRelativePath),
-    icon_url: profile.iconRelativePath ? "/api/bot-profile/icon" : null,
+    icon_url: "/api/bot-profile/icon",
     updated_at: profile.updatedAt,
     anytype_sync: profile.anytypeSync,
   };

@@ -3,6 +3,37 @@ import { join, resolve } from "node:path";
 import type { AppConfig, BotProfile, UserBackendConfig } from "../types.js";
 import { ensureDir, isObject, writeFileAtomic } from "../util.js";
 
+export const DEFAULT_BOT_ICON_PATH = "/assets/bot-icon.svg";
+export const DEFAULT_BOT_ICON_MIME = "image/svg+xml";
+
+/** Last-resort placeholder if the public SVG asset cannot be read. */
+export const EMBEDDED_DEFAULT_BOT_ICON = Buffer.from(
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none" role="img" aria-label="Bot placeholder">
+  <rect width="96" height="96" rx="24" fill="#F4EFE6"/>
+  <rect x="24" y="30" width="48" height="42" rx="14" stroke="#1C1917" stroke-width="3.5"/>
+  <path d="M48 30V16" stroke="#1C1917" stroke-width="3.5" stroke-linecap="round"/>
+  <circle cx="48" cy="14" r="5" fill="#C45C26"/>
+  <circle cx="39" cy="48" r="4.5" fill="#1C1917"/>
+  <circle cx="57" cy="48" r="4.5" fill="#C45C26"/>
+</svg>
+`,
+  "utf8",
+);
+
+export async function defaultBotIcon(
+  publicDir: string,
+): Promise<{ data: Buffer; mime: string }> {
+  try {
+    const data = await readFile(join(publicDir, "assets", "bot-icon.svg"));
+    if (data.length > 0) {
+      return { data, mime: DEFAULT_BOT_ICON_MIME };
+    }
+  } catch {
+    /* use embedded copy */
+  }
+  return { data: EMBEDDED_DEFAULT_BOT_ICON, mime: DEFAULT_BOT_ICON_MIME };
+}
+
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
 const JPEG = Buffer.from([0xff, 0xd8, 0xff]);
 const WEBP = Buffer.from("WEBP");
@@ -130,6 +161,25 @@ export class BotProfileStore {
     } catch {
       return null;
     }
+  }
+
+  async clearIcon(userId: string): Promise<BotProfile> {
+    const current = await this.get(userId);
+    if (current.iconRelativePath) {
+      const prev = resolve(this.dataDir, current.iconRelativePath);
+      if (prev.startsWith(resolve(this.dataDir))) {
+        await unlink(prev).catch(() => undefined);
+      }
+    }
+    const next: BotProfile = {
+      ...current,
+      iconRelativePath: null,
+      iconMime: null,
+      updatedAt: Date.now(),
+    };
+    next.anytypeSync = await syncToAnytype(this.config.users[userId]?.backend, next);
+    await this.save(next);
+    return next;
   }
 
   private async save(profile: BotProfile): Promise<void> {

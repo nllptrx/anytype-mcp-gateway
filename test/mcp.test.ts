@@ -37,7 +37,9 @@ describe("mcp routing", () => {
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
     });
     assert.equal(res.status, 401);
-    assert.match(res.headers.get("www-authenticate") ?? "", /resource_metadata=/);
+    const www = res.headers.get("www-authenticate") ?? "";
+    assert.match(www, /resource_metadata=/);
+    assert.match(www, /Bearer realm="Anytype MCP"/);
   });
 
   it("returns 401 for invalid bearer", async () => {

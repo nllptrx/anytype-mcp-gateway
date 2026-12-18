@@ -4,6 +4,7 @@
     "port": 8080
   },
   "publicBaseUrl": "https://mcp.example.com",
+  "resourceName": "Anytype MCP",
   "allowedOrigins": [
     "https://mcp.example.com"
   ],

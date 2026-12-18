@@ -25,6 +25,7 @@ describe("discovery, health, audit", () => {
     assert.equal(prm.status, 200);
     const prmBody = (await prm.json()) as Record<string, unknown>;
     assert.equal(typeof prmBody["resource"], "string");
+    assert.equal(prmBody["resource_name"], "Anytype MCP");
     assert.ok(Array.isArray(prmBody["authorization_servers"]));
     assert.deepEqual(prmBody["bearer_methods_supported"], ["header"]);
 

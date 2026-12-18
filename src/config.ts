@@ -4,6 +4,7 @@ import { isObject, originFromUrl } from "./util.js";
 import type { AppConfig, UserBackendConfig, UserConfig } from "./types.js";
 
 const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
+export const DEFAULT_RESOURCE_NAME = "Anytype MCP";
 
 export function defaultConfigPath(): string {
   return process.env["GATEWAY_CONFIG_PATH"] ?? "./config.json";
@@ -75,9 +76,15 @@ export function parseConfig(raw: unknown): AppConfig {
     ? raw["mcpProtocolVersions"].filter((v): v is string => typeof v === "string")
     : DEFAULT_PROTOCOL_VERSIONS;
 
+  const resourceName =
+    typeof raw["resourceName"] === "string" && raw["resourceName"].trim()
+      ? raw["resourceName"].trim()
+      : DEFAULT_RESOURCE_NAME;
+
   return {
     listen: { host, port },
     publicBaseUrl,
+    resourceName,
     allowedOrigins,
     dataDir: typeof raw["dataDir"] === "string" ? raw["dataDir"] : "./data",
     auditLogPath:
