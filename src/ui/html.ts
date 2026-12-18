@@ -129,6 +129,7 @@ export function dashboardPage(input: {
     configured: boolean;
     items: SpaceInfo[];
     error?: string | null;
+    emptyMessage?: string | null;
   };
 }): string {
   const issued = input.issued
@@ -172,7 +173,7 @@ export function dashboardPage(input: {
   return layout({
     title: "Dashboard · MCP Gateway",
     heading: input.profile.name,
-    user: input.userId,
+    user: input.profile.name,
     iconUrl: `${BOT_ICON_API}?v=${input.profile.updatedAt}`,
     body: `
       ${input.message ? `<p class="flash ok">${escapeHtml(input.message)}</p>` : ""}
@@ -197,9 +198,11 @@ export function dashboardPage(input: {
         <div class="bot-preview">
           ${botAvatarImg("avatar avatar-lg", input.profile.updatedAt)}
           <p class="meta">${
-            input.profile.iconRelativePath
+            input.profile.iconSource === "upload"
               ? "Custom bot icon"
-              : "Default placeholder icon"
+              : input.profile.iconSource === "anytype"
+                ? "Anytype account icon"
+                : "Default placeholder icon"
           }</p>
         </div>
         <form method="post" action="/api/bot-profile" class="form">
@@ -208,6 +211,13 @@ export function dashboardPage(input: {
           </label>
           <button type="submit">Save name</button>
         </form>
+        ${
+          input.profile.nameCustom
+            ? `<form method="post" action="/api/bot-profile/reset-name" class="form">
+          <button class="ghost" type="submit">Reset to default</button>
+        </form>`
+            : ""
+        }
         <form method="post" action="/api/bot-profile/icon" enctype="multipart/form-data" class="form">
           <label>Bot icon (PNG, JPEG, or WebP, max ${escapeHtml(formatByteSize(input.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES))})
             <input name="icon" type="file" accept="image/png,image/jpeg,image/webp" required>
@@ -259,6 +269,7 @@ function spacesSection(
         configured: boolean;
         items: SpaceInfo[];
         error?: string | null;
+        emptyMessage?: string | null;
       }
     | undefined,
 ): string {
@@ -289,11 +300,11 @@ function spacesSection(
         </tr>`,
     )
     .join("");
+  const emptyText = spaces.emptyMessage ?? "No spaces available";
   return `
     <section class="card">
       <h2>Spaces</h2>
       <p>Join a space from your phone or browser by pasting an Anytype invite link. No SSH required. If the space needs approval, open Anytype Desktop → Members → Requests.</p>
-      ${spaces.error ? `<p class="flash error">${escapeHtml(spaces.error)}</p>` : ""}
       <form method="post" action="/api/spaces/join" class="form">
         <label>Paste Anytype invite link
           <input name="invite" placeholder="https://invite.example/<cid>#&lt;key&gt; or anytype://invite/?cid=&hellip;&amp;key=&hellip;" required>
@@ -303,7 +314,7 @@ function spacesSection(
       <div class="table-wrap">
         <table>
           <thead><tr><th>Name</th><th>ID</th><th>Status</th><th></th></tr></thead>
-          <tbody>${rows || `<tr><td colspan="4">No spaces yet</td></tr>`}</tbody>
+          <tbody>${rows || `<tr><td colspan="4">${escapeHtml(emptyText)}</td></tr>`}</tbody>
         </table>
       </div>
     </section>`;

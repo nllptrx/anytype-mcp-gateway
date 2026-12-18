@@ -102,14 +102,16 @@ Optional long-lived API tokens are stored as `sha256$...` hashes in `users.<id>.
 
 ## Bot profile
 
-After login, each user can set a **bot name** and **bot icon** (PNG/JPEG/WebP, size-capped). Persisted as:
+After login, the dashboard header, Bot profile card, and MCP `initialize` `serverInfo` default to the **live Anytype account** (read-only): `name || global_name` and avatar, fetched from the user's upstream MCP (`users.<id>.upstreamUrl`, or `backend.url` when the backend is Streamable HTTP) via `initialize` + `tools/call` `API-get-member-me`. If `icon_image` is a file id, the gateway also tries `API-download-file`. Upstream calls use a short timeout (~3s) and an in-memory cache (5 minutes on success, 60 seconds on failure) so page loads stay fast. If Anytype is unreachable, the UI falls back to the configured `displayName` / placeholder SVG and never fails the page.
+
+Users can still set a **local override** name and icon (PNG/JPEG/WebP, size-capped). Local values win until "Reset to default". Persisted as:
 
 - `/data/profiles/<user>.json`
 - `/data/uploads/<user>-avatar.<ext>`
 
-API: `GET/PUT /api/bot-profile`, `GET/POST/DELETE /api/bot-profile/icon` (HTML reset: `POST /api/bot-profile/icon/reset`). `GET` always returns an image: the uploaded file, or a default SVG placeholder when none is set.
+API: `GET/PUT /api/bot-profile`, `POST /api/bot-profile/reset-name`, `GET/POST/DELETE /api/bot-profile/icon` (HTML reset: `POST /api/bot-profile/icon/reset`). `GET` always returns an image: the uploaded file, else the cached Anytype avatar, else a default SVG placeholder.
 
-The name is reflected in the dashboard and in MCP `initialize` `serverInfo`. The gateway **attempts** to PATCH/PUT common Anytype account endpoints; the local HTTP API typically does **not** expose bot name/avatar mutation. That failure is non-fatal. The UI and this README state clearly that the profile is stored in the gateway.
+The gateway still **attempts** to PATCH/PUT common Anytype account endpoints when a local override is saved; the local HTTP API typically does **not** expose profile mutation. That failure is non-fatal.
 
 ## Spaces (invite by link, no SSH)
 
@@ -120,7 +122,7 @@ The dashboard **Spaces** section lists the user's Anytype spaces and accepts an 
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/spaces` | List spaces for the authenticated user (`protected: true` when `id` is in `spaceControl.protectedSpaceIds`). |
+| `GET /api/spaces` | List spaces for the authenticated user (`protected: true` when `id` is in `spaceControl.protectedSpaceIds`). Empty lists and transient helper failures (`fetch failed`, restart/sync) return `200` with `spaces: []` and a friendly `message` such as `"No spaces available"` / `"No spaces available right now."` — never raw helper errors. |
 | `POST /api/spaces/join` | Join via invite link (strict server-side validation). |
 | `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. Protected ids return `400` (`Personal space cannot be left`). |
 

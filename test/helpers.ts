@@ -19,10 +19,20 @@ export function pngOfSize(bytes: number): Buffer {
   return Buffer.concat([PNG_1x1, Buffer.alloc(bytes - PNG_1x1.length)]);
 }
 
+export type MockMcpProfile = {
+  name?: string;
+  global_name?: string;
+  icon_image?: string;
+  iconBytes?: Buffer;
+  iconMime?: string;
+  fail?: boolean;
+};
+
 export type MockMcp = {
   url: string;
   label: string;
   requests: unknown[];
+  profile: MockMcpProfile | null;
   close: () => Promise<void>;
 };
 
@@ -31,6 +41,9 @@ export type MockHelper = {
   token: string;
   label: string;
   spaces: Map<string, { id: string; name: string; status: string }>;
+  listMode: "ok" | "empty" | "drop";
+  joinMode: "ok" | "drop";
+  leaveMode: "ok" | "drop";
   lastJoin?: string;
   close: () => Promise<void>;
 };
@@ -92,13 +105,24 @@ function listSpacesPayload(label: string, id: unknown) {
   };
 }
 
-function handleMockMcpMessage(label: string, msg: Record<string, unknown>): unknown | null {
+function handleMockMcpMessage(
+  state: { label: string; profile: MockMcpProfile | null },
+  msg: Record<string, unknown>,
+): unknown | null {
   if (!("id" in msg) && typeof msg["method"] === "string") {
     return null;
   }
   const method = msg["method"];
   const id = msg["id"] ?? null;
+  const label = state.label;
   if (method === "initialize") {
+    if (state.profile?.fail) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: "upstream failed" },
+      };
+    }
     return {
       jsonrpc: "2.0",
       id,
@@ -133,6 +157,50 @@ function handleMockMcpMessage(label: string, msg: Record<string, unknown>): unkn
     if (name === "API-list-spaces" || name === "list-spaces") {
       return listSpacesPayload(label, id);
     }
+    if (name === "API-get-member-me" || name === "get-member-me") {
+      if (state.profile?.fail) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32000, message: "upstream failed" },
+        };
+      }
+      if (state.profile) {
+        const member = {
+          name: state.profile.name,
+          global_name: state.profile.global_name,
+          icon_image:
+            state.profile.icon_image ??
+            (state.profile.iconBytes ? "file-avatar" : undefined),
+        };
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: JSON.stringify(member) }],
+            structuredContent: { member },
+          },
+        };
+      }
+    }
+    if (name === "API-download-file" || name === "download-file") {
+      if (state.profile?.iconBytes) {
+        const mime = state.profile.iconMime ?? "image/png";
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [
+              {
+                type: "image",
+                mimeType: mime,
+                data: state.profile.iconBytes.toString("base64"),
+              },
+            ],
+          },
+        };
+      }
+    }
     return {
       jsonrpc: "2.0",
       id,
@@ -145,7 +213,13 @@ function handleMockMcpMessage(label: string, msg: Record<string, unknown>): unkn
 }
 
 export function startMockMcp(label: string): Promise<MockMcp> {
-  const requests: unknown[] = [];
+  const state: MockMcp = {
+    url: "",
+    label,
+    requests: [],
+    profile: null,
+    close: async () => undefined,
+  };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       if (req.method === "DELETE") {
@@ -167,7 +241,7 @@ export function startMockMcp(label: string): Promise<MockMcp> {
       }
       const raw = await readReq(req);
       const body = raw.length ? JSON.parse(raw.toString("utf8")) : {};
-      requests.push(body);
+      state.requests.push(body);
       const accept = String(req.headers.accept ?? "");
       const asSse =
         accept.includes("text/event-stream") && !accept.includes("application/json");
@@ -193,7 +267,7 @@ export function startMockMcp(label: string): Promise<MockMcp> {
         const out = body
           .map((item) =>
             item && typeof item === "object" && !Array.isArray(item)
-              ? handleMockMcpMessage(label, item as Record<string, unknown>)
+              ? handleMockMcpMessage(state, item as Record<string, unknown>)
               : { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } },
           )
           .filter((item) => item != null);
@@ -202,7 +276,7 @@ export function startMockMcp(label: string): Promise<MockMcp> {
       }
       const msg =
         body && typeof body === "object" && !Array.isArray(body)
-          ? handleMockMcpMessage(label, body as Record<string, unknown>)
+          ? handleMockMcpMessage(state, body as Record<string, unknown>)
           : { jsonrpc: "2.0", id: null, result: {} };
       send(msg ?? { jsonrpc: "2.0", id: null, result: {} });
     })().catch(() => {
@@ -212,12 +286,11 @@ export function startMockMcp(label: string): Promise<MockMcp> {
       res.end();
     });
   });
-  return listen(server).then((l) => ({
-    url: `${l.url}/mcp`,
-    label,
-    requests,
-    close: l.close,
-  }));
+  return listen(server).then((l) => {
+    state.url = `${l.url}/mcp`;
+    state.close = l.close;
+    return state;
+  });
 }
 
 export function startMockHelper(label: string): Promise<MockHelper> {
@@ -231,6 +304,9 @@ export function startMockHelper(label: string): Promise<MockHelper> {
     token,
     label,
     spaces,
+    listMode: "ok",
+    joinMode: "ok",
+    leaveMode: "ok",
     close: async () => undefined,
   };
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -250,10 +326,22 @@ export function startMockHelper(label: string): Promise<MockHelper> {
         return;
       }
       if (req.method === "GET" && url.pathname === "/spaces") {
+        if (helper.listMode === "drop") {
+          req.socket.destroy();
+          return;
+        }
+        if (helper.listMode === "empty") {
+          send(200, { spaces: [] });
+          return;
+        }
         send(200, { spaces: [...spaces.values()] });
         return;
       }
       if (req.method === "POST" && url.pathname === "/spaces/join") {
+        if (helper.joinMode === "drop") {
+          req.socket.destroy();
+          return;
+        }
         const body = JSON.parse((await readReq(req)).toString("utf8") || "{}") as {
           inviteUrl?: string;
         };
@@ -273,6 +361,10 @@ export function startMockHelper(label: string): Promise<MockHelper> {
         return;
       }
       if (req.method === "POST" && url.pathname === "/spaces/leave") {
+        if (helper.leaveMode === "drop") {
+          req.socket.destroy();
+          return;
+        }
         const body = JSON.parse((await readReq(req)).toString("utf8") || "{}") as {
           spaceId?: string;
         };

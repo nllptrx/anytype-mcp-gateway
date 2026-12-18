@@ -5,6 +5,7 @@ import {
   SpaceControlError,
 } from "../spaces/client.js";
 import { assertSpaceId, InviteParseError } from "../spaces/invite.js";
+import { friendlySpaceActionError } from "../spaces/messages.js";
 import type {
   JsonRpcId,
   JsonRpcMessage,
@@ -242,7 +243,7 @@ async function executeJoin(
     });
     return mcpToolResult(input.request.id, {
       error: status === 400 ? "invalid_invite" : "space_helper_error",
-      error_description: (err as Error).message,
+      error_description: friendlySpaceActionError((err as Error).message),
     }, true);
   }
 }
@@ -316,7 +317,7 @@ async function executeLeave(
     });
     return mcpToolResult(input.request.id, {
       error: status === 400 ? "invalid_space_id" : "space_helper_error",
-      error_description: (err as Error).message,
+      error_description: friendlySpaceActionError((err as Error).message),
     }, true);
   }
 }
