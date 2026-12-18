@@ -316,14 +316,16 @@ export function authorizePage(input: {
       <section class="card">
         <p><code>${escapeHtml(input.clientId)}</code> wants to access your MCP endpoint.</p>
         <p class="meta">Redirect: ${escapeHtml(input.redirectUri)}</p>
-        <form method="post" action="/authorize?${escapeHtml(input.query)}" class="form">
-          <input type="hidden" name="consent" value="allow">
-          <button type="submit">Allow</button>
-        </form>
-        <form method="post" action="/authorize?${escapeHtml(input.query)}" class="form">
-          <input type="hidden" name="consent" value="deny">
-          <button class="ghost" type="submit">Deny</button>
-        </form>
+        <div class="consent-actions">
+          <form method="post" action="/authorize?${escapeHtml(input.query)}">
+            <input type="hidden" name="consent" value="allow">
+            <button type="submit">Allow</button>
+          </form>
+          <form method="post" action="/authorize?${escapeHtml(input.query)}">
+            <input type="hidden" name="consent" value="deny">
+            <button class="ghost" type="submit">Deny</button>
+          </form>
+        </div>
       </section>
     `,
   });

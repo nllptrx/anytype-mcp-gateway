@@ -138,6 +138,18 @@ button.ghost {
 .copy-row { display: flex; gap: 8px; }
 .copy-row input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.82rem; }
 
+.consent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.consent-actions form { margin: 0; }
+.consent-actions button { min-width: 7.5rem; }
+
 .flash {
   border-radius: 12px;
   padding: 12px 14px;
