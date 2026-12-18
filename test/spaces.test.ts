@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { after, before, describe, it } from "node:test";
 import { USER_COOKIE } from "../src/http/cookies.js";
+import { isTombstoneSpace } from "../src/spaces/client.js";
 import { parseInviteLink } from "../src/spaces/invite.js";
 import {
   friendlySpaceActionError,
@@ -200,6 +201,102 @@ describe("spaces", { concurrency: false }, () => {
     ]);
     const top = parseList(JSON.stringify({ spaces: [{ id: "x", name: "Y", status: "ok" }] }));
     assert.deepEqual(top, [{ id: "x", name: "Y", status: "ok" }]);
+  });
+
+  it("treats removed/deleted/SpaceDeleted rows as tombstones", () => {
+    assert.equal(isTombstoneSpace({ id: "a", state: "removed" }), true);
+    assert.equal(isTombstoneSpace({ id: "a", state: "REMOVED" }), true);
+    assert.equal(isTombstoneSpace({ id: "a", status: "deleted" }), true);
+    assert.equal(isTombstoneSpace({ id: "a", account_status: "SpaceDeleted" }), true);
+    assert.equal(isTombstoneSpace({ id: "a", accountStatus: "spacedeleted" }), true);
+    assert.equal(isTombstoneSpace({ id: "a", state: "joined" }), false);
+    assert.equal(isTombstoneSpace({ id: "a", state: "active" }), false);
+    assert.equal(isTombstoneSpace({ id: "a", status: "ok" }), false);
+  });
+
+  it("omits removed and SpaceDeleted spaces from parseList", () => {
+    const parsed = parseList(
+      JSON.stringify({
+        result: {
+          spaces: [
+            { id: "alive-joined", name: "Team", state: "joined" },
+            { id: "gone-removed", name: "Old", state: "removed" },
+            { id: "gone-deleted", name: "Gone", state: "Deleted" },
+            { id: "gone-account", name: "Tomb", state: "Ok", account_status: "SpaceDeleted" },
+            { id: "alive-active", name: "Home", state: "active" },
+            { id: "gone-account-camel", name: "Tomb2", accountStatus: "SpaceDeleted" },
+          ],
+        },
+      }),
+    );
+    assert.deepEqual(
+      parsed.map((s) => s.id),
+      ["alive-joined", "alive-active"],
+    );
+    const table = parseList(
+      ["ID NAME STATUS", "keep Work joined", "drop Old removed", "keep2 Home active"].join("\n"),
+    );
+    assert.deepEqual(
+      table.map((s) => s.id),
+      ["keep", "keep2"],
+    );
+  });
+
+  it("hides tombstone spaces from API and HTML listings", async () => {
+    const extras = [
+      {
+        id: "alessandro-removed",
+        name: "Removed tombstone",
+        status: "removed",
+        state: "removed",
+      },
+      {
+        id: "alessandro-spacedeleted",
+        name: "Account deleted",
+        status: "ok",
+        account_status: "SpaceDeleted",
+      },
+      { id: "alessandro-active", name: "Work", status: "joined", state: "joined" },
+    ] as const;
+    for (const space of extras) {
+      env.helperA.spaces.set(space.id, { ...space });
+    }
+    try {
+      const a = await login(env, "alessandro");
+      const listed = await fetch(`${env.url}/api/spaces`, { headers: a.headers });
+      assert.equal(listed.status, 200);
+      const body = (await listed.json()) as { spaces: Array<{ id: string }> };
+      const ids = body.spaces.map((s) => s.id);
+      assert.ok(ids.includes("alessandro-home"));
+      assert.ok(ids.includes("alessandro-active"));
+      assert.equal(ids.includes("alessandro-removed"), false);
+      assert.equal(ids.includes("alessandro-spacedeleted"), false);
+
+      const loginRes = await fetch(`${env.url}/auth/login`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          username: "alessandro",
+          password: env.passwords.alessandro,
+        }),
+      });
+      const cookie = cookieFrom(loginRes, USER_COOKIE);
+      assert.ok(cookie);
+      for (const path of ["/", "/spaces"] as const) {
+        const page = await fetch(`${env.url}${path}`, { headers: { cookie } });
+        const html = await page.text();
+        assert.match(html, /alessandro-home/);
+        assert.match(html, /alessandro-active/);
+        assert.doesNotMatch(html, /alessandro-removed/);
+        assert.doesNotMatch(html, /alessandro-spacedeleted/);
+        assert.doesNotMatch(html, /Removed tombstone/);
+        assert.doesNotMatch(html, /Account deleted/);
+      }
+    } finally {
+      for (const space of extras) {
+        env.helperA.spaces.delete(space.id);
+      }
+    }
   });
 
   it("records join/leave in the audit log without invite keys", async () => {
