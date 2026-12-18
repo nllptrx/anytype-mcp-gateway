@@ -10,6 +10,11 @@ const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.PORT || 8787);
 const CID = /^[A-Za-z0-9][A-Za-z0-9._-]{7,200}$/;
 const KEY = /^[A-Za-z0-9._~+/-]+=*$/;
+// Space ids may be short aliases (e.g. "m3mbae"); file/icon ids are CIDs.
+const FILE_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
+const API_BASE = (process.env.ANYTYPE_API_BASE_URL || "http://127.0.0.1:31012").replace(/\/+$/, "");
+const API_KEY = process.env.ANYTYPE_API_KEY || "";
+export const MAX_FILE_BYTES = 5 * 1024 * 1024;
 
 function authorized(req) {
   const hdr = req.headers.authorization ?? "";
@@ -103,6 +108,67 @@ function classifyJoin(text) {
   return "joined";
 }
 
+/**
+ * Stream a file/icon from the local Anytype API.
+ * GET /v2/spaces/{space_id}/files/{file_id}/content (Anytype API v2).
+ * Only image/* responses within MAX_FILE_BYTES are returned.
+ */
+async function serveFile(res, spaceId, fileId) {
+  if (!API_KEY) {
+    send(res, 503, { error: "file_fetch_unavailable" });
+    return;
+  }
+  const target = `${API_BASE}/v2/spaces/${encodeURIComponent(spaceId)}/files/${encodeURIComponent(fileId)}/content`;
+  let upstream;
+  try {
+    upstream = await fetch(target, {
+      headers: { authorization: `Bearer ${API_KEY}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    send(res, 502, { error: "upstream_unreachable" });
+    return;
+  }
+  if (!upstream.ok) {
+    await upstream.body?.cancel().catch(() => undefined);
+    send(res, upstream.status === 404 ? 404 : 502, { error: "file_unavailable" });
+    return;
+  }
+  const mime = String(upstream.headers.get("content-type") || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  const declared = Number(upstream.headers.get("content-length") || "0");
+  if (!mime.startsWith("image/") || declared > MAX_FILE_BYTES) {
+    await upstream.body?.cancel().catch(() => undefined);
+    send(res, 415, { error: "not_an_image" });
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of upstream.body ?? []) {
+      size += chunk.length;
+      if (size > MAX_FILE_BYTES) {
+        send(res, 413, { error: "file_too_large" });
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    }
+  } catch {
+    if (!res.headersSent) send(res, 502, { error: "upstream_read_failed" });
+    return;
+  }
+  const data = Buffer.concat(chunks);
+  res.writeHead(200, {
+    "content-type": mime,
+    "content-length": String(data.length),
+    "cache-control": "no-store",
+  });
+  res.end(data);
+}
+
 function send(res, status, body) {
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
@@ -129,6 +195,24 @@ export function startSpaceHelper() {
       }
       if (!authorized(req)) {
         send(res, 401, { error: "unauthorized" });
+        return;
+      }
+      const fileMatch = /^\/files\/([^/]+)\/([^/]+)$/.exec(url.pathname);
+      if (req.method === "GET" && fileMatch) {
+        let spaceId;
+        let fileId;
+        try {
+          spaceId = decodeURIComponent(fileMatch[1]);
+          fileId = decodeURIComponent(fileMatch[2]);
+        } catch {
+          send(res, 400, { error: "invalid file reference" });
+          return;
+        }
+        if (!FILE_REF.test(spaceId) || !FILE_REF.test(fileId)) {
+          send(res, 400, { error: "invalid file reference" });
+          return;
+        }
+        await serveFile(res, spaceId, fileId);
         return;
       }
       if (req.method === "GET" && url.pathname === "/spaces") {
