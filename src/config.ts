@@ -173,7 +173,17 @@ function parseSpaceControl(
   } catch {
     throw new Error(`users.${id}.spaceControl.url must be an absolute http(s) URL`);
   }
-  return { url: url.replace(/\/+$/, ""), token };
+  const protectedRaw = nested?.["protectedSpaceIds"];
+  const protectedSpaceIds = Array.isArray(protectedRaw)
+    ? protectedRaw.filter((item): item is string => typeof item === "string" && item.length > 0)
+    : undefined;
+  return {
+    url: url.replace(/\/+$/, ""),
+    token,
+    ...(protectedSpaceIds && protectedSpaceIds.length > 0
+      ? { protectedSpaceIds }
+      : {}),
+  };
 }
 
 function parseBackend(id: string, value: unknown): UserBackendConfig {

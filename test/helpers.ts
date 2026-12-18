@@ -141,7 +141,8 @@ export function startMockMcp(label: string): Promise<MockMcp> {
 export function startMockHelper(label: string): Promise<MockHelper> {
   const token = randomToken();
   const spaces = new Map<string, { id: string; name: string; status: string }>([
-    [`${label}-home`, { id: `${label}-home`, name: `${label} home`, status: "ok" }],
+    [`${label}-home`, { id: `${label}-home`, name: "", status: "ok" }],
+    [`${label}-unnamed`, { id: `${label}-unnamed`, name: "", status: "ok" }],
   ]);
   const helper: MockHelper = {
     url: "",
@@ -245,7 +246,11 @@ export async function startTestEnv(): Promise<TestEnv> {
         displayName: "Alessandro bot",
         apiTokenHashes: [hashApiToken(apiToken)],
         backend: { type: "http", url: mcpA.url },
-        spaceControl: { url: helperA.url, token: helperA.token },
+        spaceControl: {
+          url: helperA.url,
+          token: helperA.token,
+          protectedSpaceIds: ["alessandro-home"],
+        },
       },
       valentina: {
         passwordHash: hashV,

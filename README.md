@@ -118,9 +118,9 @@ The dashboard **Spaces** section lists the user's Anytype spaces and accepts an 
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/spaces` | List spaces for the authenticated user. |
+| `GET /api/spaces` | List spaces for the authenticated user (`protected: true` when `id` is in `spaceControl.protectedSpaceIds`). |
 | `POST /api/spaces/join` | Join via invite link (strict server-side validation). |
-| `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. |
+| `POST /api/spaces/:spaceId/leave` or `DELETE /api/spaces/:spaceId` | Leave. Protected ids return `400` (`Personal space cannot be left`). |
 
 Malformed links (shell metacharacters, wrong scheme, short cid/key) return `400`. Invite keys are **never** written to the audit log.
 

@@ -4,6 +4,14 @@ import type { AuthSession, BotProfile, EventRecord, SpaceInfo } from "../types.j
 
 const BOT_ICON_API = "/api/bot-profile/icon";
 
+export function spaceDisplayName(space: Pick<SpaceInfo, "id" | "name" | "protected">): string {
+  const name = space.name.trim();
+  if (name && name !== space.id) {
+    return name;
+  }
+  return space.protected ? "Personal space" : "Unnamed space";
+}
+
 function botAvatarImg(className: string, cacheBust = 0): string {
   const src = `${BOT_ICON_API}?v=${cacheBust}`;
   return `<img class="${className}" src="${escapeHtml(src)}" alt="" onerror="this.onerror=null;this.src='${DEFAULT_BOT_ICON_PATH}'">`;
@@ -209,13 +217,15 @@ export function dashboardPage(input: {
       ${spacesSection(input.spaces)}
       <section class="card">
         <h2>Sessions</h2>
-        <table>
-          <thead>
-            <tr><th>ID</th><th>Kind</th><th>Created</th><th>Expires</th><th></th></tr>
-          </thead>
-          <tbody>${sessions || `<tr><td colspan="5">No sessions</td></tr>`}</tbody>
-        </table>
-        <form method="post" action="/auth/logout">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>ID</th><th>Kind</th><th>Created</th><th>Expires</th><th></th></tr>
+            </thead>
+            <tbody>${sessions || `<tr><td colspan="5">No sessions</td></tr>`}</tbody>
+          </table>
+        </div>
+        <form method="post" action="/auth/logout" class="table-actions">
           <button class="ghost" type="submit">Log out current session</button>
         </form>
       </section>
@@ -258,14 +268,16 @@ function spacesSection(
     .map(
       (s) => `
         <tr>
-          <td>${escapeHtml(s.name)}</td>
-          <td><code>${escapeHtml(s.id)}</code></td>
+          <td>${escapeHtml(spaceDisplayName(s))}</td>
+          <td class="space-id" title="${escapeHtml(s.id)}"><code>${escapeHtml(s.id)}</code></td>
           <td>${escapeHtml(s.status)}</td>
-          <td>
-            <form method="post" action="/api/spaces/${encodeURIComponent(s.id)}/leave">
+          <td class="space-actions">${
+            s.protected
+              ? `<span class="meta">Protected</span>`
+              : `<form method="post" action="/api/spaces/${encodeURIComponent(s.id)}/leave">
               <button class="ghost" type="submit">Leave</button>
-            </form>
-          </td>
+            </form>`
+          }</td>
         </tr>`,
     )
     .join("");
