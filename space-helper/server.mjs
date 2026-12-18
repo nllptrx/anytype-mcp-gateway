@@ -51,6 +51,19 @@ function parseInvite(raw) {
   throw new Error("invalid invite");
 }
 
+/** Deleted CLI tombstones (`state: removed|deleted` or `account_status: SpaceDeleted`). */
+export function isTombstoneSpace(row) {
+  if (!row || typeof row !== "object") {
+    return false;
+  }
+  const state = String(row.state ?? row.status ?? "").toLowerCase();
+  if (state === "removed" || state === "deleted") {
+    return true;
+  }
+  const account = String(row.accountStatus ?? row.account_status ?? "");
+  return account.toLowerCase() === "spacedeleted";
+}
+
 /** Parse `anytype space list --json` (or a text table fallback). Empty names stay "". */
 export function parseList(stdout) {
   try {
@@ -65,6 +78,7 @@ export function parseList(stdout) {
             ? parsed.data
             : [];
     return rows
+      .filter((r) => r && !isTombstoneSpace(r))
       .map((r) => ({
         id: r.id ?? r.spaceId ?? r.space_id,
         name: typeof r.name === "string" ? r.name : "",
@@ -79,7 +93,7 @@ export function parseList(stdout) {
         const status = rest.length ? rest.pop() : "ok";
         return id ? { id, name: rest.join(" ") || "", status } : null;
       })
-      .filter(Boolean);
+      .filter((r) => r && !isTombstoneSpace(r));
   }
 }
 

@@ -36,11 +36,20 @@ export type MockMcp = {
   close: () => Promise<void>;
 };
 
+export type MockSpace = {
+  id: string;
+  name: string;
+  status: string;
+  state?: string;
+  account_status?: string;
+  accountStatus?: string;
+};
+
 export type MockHelper = {
   url: string;
   token: string;
   label: string;
-  spaces: Map<string, { id: string; name: string; status: string }>;
+  spaces: Map<string, MockSpace>;
   listMode: "ok" | "empty" | "drop";
   joinMode: "ok" | "drop";
   leaveMode: "ok" | "drop";
@@ -295,7 +304,7 @@ export function startMockMcp(label: string): Promise<MockMcp> {
 
 export function startMockHelper(label: string): Promise<MockHelper> {
   const token = randomToken();
-  const spaces = new Map<string, { id: string; name: string; status: string }>([
+  const spaces = new Map<string, MockSpace>([
     [`${label}-home`, { id: `${label}-home`, name: "", status: "ok" }],
     [`${label}-unnamed`, { id: `${label}-unnamed`, name: "", status: "ok" }],
   ]);

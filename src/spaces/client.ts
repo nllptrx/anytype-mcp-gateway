@@ -28,6 +28,19 @@ export async function listSpaces(
     .map((s) => ({ ...s, protected: protectedIds.has(s.id) }));
 }
 
+/** Deleted CLI tombstones (`state: removed|deleted` or `account_status: SpaceDeleted`). */
+export function isTombstoneSpace(value: unknown): boolean {
+  if (!isObject(value)) {
+    return false;
+  }
+  const state = String(value["state"] ?? value["status"] ?? "").toLowerCase();
+  if (state === "removed" || state === "deleted") {
+    return true;
+  }
+  const account = String(value["accountStatus"] ?? value["account_status"] ?? "");
+  return account.toLowerCase() === "spacedeleted";
+}
+
 export async function joinSpace(
   control: SpaceControlConfig,
   inviteRaw: string,
@@ -121,7 +134,7 @@ async function readJson(res: Response): Promise<Record<string, unknown>> {
 }
 
 function mapSpace(value: unknown): SpaceInfo | null {
-  if (!isObject(value)) {
+  if (!isObject(value) || isTombstoneSpace(value)) {
     return null;
   }
   const id = String(value["id"] ?? value["spaceId"] ?? value["space_id"] ?? "");
