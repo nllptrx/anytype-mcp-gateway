@@ -241,6 +241,23 @@ export function parseCookies(headerValue: string | undefined): Record<string, st
   return out;
 }
 
+export function formatByteSize(bytes: number): string {
+  const mib = 1024 * 1024;
+  if (bytes >= mib && bytes % mib === 0) {
+    return `${bytes / mib} MiB`;
+  }
+  if (bytes >= 1024 && bytes % 1024 === 0) {
+    return `${bytes / 1024} KB`;
+  }
+  if (bytes >= mib) {
+    return `${(bytes / mib).toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${Math.round(bytes / 1024)} KB`;
+  }
+  return `${bytes} bytes`;
+}
+
 export function escapeHtml(value: string): string {
   return value
     .replaceAll("&", "&amp;")

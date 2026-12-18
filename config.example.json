@@ -13,6 +13,7 @@
   "accessTokenTtlSeconds": 3600,
   "refreshTokenTtlSeconds": 2592000,
   "trustProxy": true,
+  "maxUploadBytes": 5242880,
   "admin": {
     "username": "admin",
     "passwordHash": "REPLACE_WITH_OUTPUT_OF_npm_run_hash-password"

@@ -39,6 +39,7 @@ import {
 } from "../ui/html.js";
 import {
   clientIp,
+  formatByteSize,
   forwardedProto,
   header,
   parseCookies,
@@ -405,6 +406,7 @@ async function handleUserLogin(ctx: Ctx, mode: "html" | "json"): Promise<void> {
         sessionId: tokens.sessionId,
       },
       mcpUrl: `${ctx.config.publicBaseUrl}/mcp`,
+      maxUploadBytes: ctx.config.maxUploadBytes,
       spaces: await loadSpaces(ctx, creds.username),
     }),
   );
@@ -719,6 +721,7 @@ async function handleHome(ctx: Ctx): Promise<void> {
       profile,
       sessions: ctx.store.listAuthSessions(principal.userId),
       mcpUrl: `${ctx.config.publicBaseUrl}/mcp`,
+      maxUploadBytes: ctx.config.maxUploadBytes,
       message: ctx.url.searchParams.get("message") ?? undefined,
       error: ctx.url.searchParams.get("error") ?? undefined,
       spaces: await loadSpaces(ctx, principal.userId),
@@ -963,15 +966,16 @@ async function handlePostIcon(ctx: Ctx): Promise<void> {
   if (!principal) {
     return;
   }
+  const ct = header(ctx.req, "content-type") ?? "";
+  const browserForm = ct.includes("multipart/form-data") && !wantsJson(ctx);
   try {
-    const ct = header(ctx.req, "content-type") ?? "";
     let data: Buffer;
     let mime: string | undefined;
     if (ct.includes("multipart/form-data")) {
       const parsed = await parseMultipart(ctx.req, ctx.config.maxUploadBytes);
       const file = parsed.files.find((f) => f.fieldName === "icon") ?? parsed.files[0];
       if (!file) {
-        json(ctx.res, 400, { error: "invalid_request" });
+        sendIconError(ctx, 400, "Choose a PNG, JPEG, or WebP image.", browserForm);
         return;
       }
       data = file.data;
@@ -988,11 +992,30 @@ async function handlePostIcon(ctx: Ctx): Promise<void> {
     redirect(ctx.res, "/");
   } catch (err) {
     const status = err instanceof BodyLimitError ? 413 : 400;
-    json(ctx.res, status, {
-      error: "invalid_request",
-      error_description: (err as Error).message,
-    });
+    sendIconError(ctx, status, iconErrorMessage(err, ctx.config.maxUploadBytes), browserForm);
   }
+}
+
+function iconErrorMessage(err: unknown, maxUploadBytes: number): string {
+  if (err instanceof BodyLimitError) {
+    return `Image is too large. Maximum size is ${formatByteSize(maxUploadBytes)}.`;
+  }
+  const msg = err instanceof Error ? err.message : "Could not upload icon.";
+  if (/png|jpeg|webp|image/i.test(msg)) {
+    return "Icon must be a PNG, JPEG, or WebP image.";
+  }
+  return msg;
+}
+
+function sendIconError(ctx: Ctx, status: number, message: string, browserForm: boolean): void {
+  if (browserForm) {
+    redirect(ctx.res, `/?error=${encodeURIComponent(message)}`);
+    return;
+  }
+  json(ctx.res, status, {
+    error: status === 413 ? "payload_too_large" : "invalid_request",
+    error_description: message,
+  });
 }
 
 async function handleClearIcon(ctx: Ctx): Promise<void> {
@@ -1304,7 +1327,11 @@ function str(value: unknown): string | undefined {
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "content-type": "application/json" });
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (status === 413) {
+    headers["connection"] = "close";
+  }
+  res.writeHead(status, headers);
   res.end(JSON.stringify(body));
 }
 

@@ -1,6 +1,13 @@
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DEFAULT_MAX_UPLOAD_BYTES } from "../config.js";
+import { hashedPublicPath } from "../http/static.js";
 import { DEFAULT_BOT_ICON_PATH } from "../profiles/bot.js";
-import { escapeHtml, iso } from "../util.js";
+import { escapeHtml, formatByteSize, iso } from "../util.js";
 import type { AuthSession, BotProfile, EventRecord, SpaceInfo } from "../types.js";
+
+const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "public");
+export const APP_CSS_HREF = hashedPublicPath(PUBLIC_DIR, "/assets/app.css");
 
 const BOT_ICON_API = "/api/bot-profile/icon";
 
@@ -33,7 +40,7 @@ export function layout(input: {
   <title>${escapeHtml(input.title)}</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="alternate icon" href="/favicon.png" type="image/png">
-  <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="${APP_CSS_HREF}">
 </head>
 <body>
   <div class="shell">
@@ -115,6 +122,7 @@ export function dashboardPage(input: {
     sessionId: string;
   };
   mcpUrl: string;
+  maxUploadBytes?: number;
   message?: string;
   error?: string;
   spaces?: {
@@ -201,7 +209,7 @@ export function dashboardPage(input: {
           <button type="submit">Save name</button>
         </form>
         <form method="post" action="/api/bot-profile/icon" enctype="multipart/form-data" class="form">
-          <label>Bot icon (PNG, JPEG, or WebP)
+          <label>Bot icon (PNG, JPEG, or WebP, max ${escapeHtml(formatByteSize(input.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES))})
             <input name="icon" type="file" accept="image/png,image/jpeg,image/webp" required>
           </label>
           <button type="submit">Upload icon</button>

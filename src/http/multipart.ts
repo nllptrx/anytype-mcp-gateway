@@ -23,6 +23,8 @@ export async function parseMultipart(
   if (!boundary) {
     throw new Error("missing multipart boundary");
   }
+  // readBody drains oversized payloads instead of destroying the socket,
+  // so callers can still flush a 413 through reverse proxies.
   const body = await readBody(req, maxBytes + 4096);
   if (body.length > maxBytes + 4096) {
     throw new BodyLimitError();
