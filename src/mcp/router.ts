@@ -65,11 +65,19 @@ export class McpRouter {
     body: Buffer,
   ): Promise<void> {
     const started = Date.now();
-    const originErr = this.rejectBadOrigin(req, res);
-    if (originErr) {
+    const incomingSessionHint = header(req, "mcp-session-id");
+    if (await this.rejectBadOrigin(req, res, principal, "POST", incomingSessionHint, started)) {
       return;
     }
-    const protocolCheck = this.checkProtocolVersion(req, res, true);
+    const protocolCheck = await this.checkProtocolVersion(
+      req,
+      res,
+      true,
+      principal,
+      "POST",
+      incomingSessionHint,
+      started,
+    );
     if (!protocolCheck.ok) {
       return;
     }
@@ -78,6 +86,7 @@ export class McpRouter {
     try {
       payload = body.length === 0 ? null : JSON.parse(body.toString("utf8"));
     } catch {
+      await this.auditRejection(principal, "POST", 400, incomingSessionHint, started, "parse_error");
       this.json(res, 400, jsonRpcError(null, -32700, "Parse error"));
       return;
     }
@@ -86,6 +95,7 @@ export class McpRouter {
     try {
       parsed = parseMcpPayload(payload);
     } catch {
+      await this.auditRejection(principal, "POST", 400, incomingSessionHint, started, "invalid_request");
       this.json(res, 400, jsonRpcError(null, -32600, "Invalid Request"));
       return;
     }
@@ -126,16 +136,19 @@ export class McpRouter {
       return;
     }
     if (incomingSession && mcpSession?.terminatedAt != null) {
+      await this.auditRejection(principal, method, 404, incomingSession, started, "session_terminated");
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "session_terminated" }));
       return;
     }
     if (incomingSession && !mcpSession) {
+      await this.auditRejection(principal, method, 404, incomingSession, started, "unknown_session");
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "unknown_session" }));
       return;
     }
     if (!isInitialize && !incomingSession) {
+      await this.auditRejection(principal, method, 400, null, started, "missing_mcp_session");
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "missing_mcp_session" }));
       return;
@@ -157,6 +170,7 @@ export class McpRouter {
 
     const user = this.config.users[principal.userId];
     if (!user) {
+      await this.auditRejection(principal, method, 403, mcpSession.id, started, "unknown_user");
       this.json(res, 403, { error: "unknown_user" });
       return;
     }
@@ -373,35 +387,41 @@ export class McpRouter {
     res: ServerResponse,
     principal: Principal,
   ): Promise<void> {
-    if (this.rejectBadOrigin(req, res)) {
+    const started = Date.now();
+    const sessionId = header(req, "mcp-session-id");
+    if (await this.rejectBadOrigin(req, res, principal, "GET", sessionId, started)) {
       return;
     }
-    if (!this.checkProtocolVersion(req, res, false).ok) {
+    if (!(await this.checkProtocolVersion(req, res, false, principal, "GET", sessionId, started)).ok) {
       return;
     }
     if (!header(req, "accept")?.includes("text/event-stream")) {
+      await this.auditRejection(principal, "GET", 405, sessionId, started, "missing_sse_accept");
       res.writeHead(405, { allow: "GET, POST, DELETE" });
       res.end();
       return;
     }
-    const sessionId = header(req, "mcp-session-id");
     if (!sessionId) {
+      await this.auditRejection(principal, "GET", 400, null, started, "missing_mcp_session");
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "missing_mcp_session" }));
       return;
     }
     const session = this.store.getMcpSession(sessionId);
     if (!session) {
+      await this.auditRejection(principal, "GET", 404, sessionId, started, "unknown_session");
       res.writeHead(404);
       res.end();
       return;
     }
     if (session.userId !== principal.userId) {
+      await this.auditRejection(principal, "GET", 403, sessionId, started, "cross_user_session");
       res.writeHead(403);
       res.end();
       return;
     }
     if (session.terminatedAt != null) {
+      await this.auditRejection(principal, "GET", 404, sessionId, started, "session_terminated");
       res.writeHead(404);
       res.end();
       return;
@@ -413,7 +433,7 @@ export class McpRouter {
       req.on("close", () => ac.abort());
       const protectedIds = protectedSpaceIdSet(user);
       try {
-        await proxyToHttpBackend({
+        const proxied = await proxyToHttpBackend({
           backend: user.backend,
           method: "GET",
           accept: "text/event-stream",
@@ -427,6 +447,30 @@ export class McpRouter {
               ? (raw) => transformSseEvent(raw, protectedIds)
               : undefined,
         });
+        if (!proxied.streamed && !res.headersSent) {
+          const outHeaders: Record<string, string> = {};
+          if (proxied.contentType) {
+            outHeaders["content-type"] = proxied.contentType;
+          }
+          if (proxied.status === 405) {
+            outHeaders["allow"] = "POST, DELETE, OPTIONS";
+          }
+          if (proxied.body.length > 0) {
+            outHeaders["content-length"] = proxied.body.length.toString();
+          }
+          if (proxied.status >= 400) {
+            await this.auditRejection(
+              principal,
+              "GET",
+              proxied.status,
+              session.id,
+              started,
+              "upstream_get_rejected",
+            );
+          }
+          res.writeHead(proxied.status, outHeaders);
+          res.end(proxied.body);
+        }
       } catch {
         if (!res.headersSent) {
           res.writeHead(502);
@@ -467,22 +511,26 @@ export class McpRouter {
     res: ServerResponse,
     principal: Principal,
   ): Promise<void> {
-    if (this.rejectBadOrigin(req, res)) {
+    const started = Date.now();
+    const sessionId = header(req, "mcp-session-id");
+    if (await this.rejectBadOrigin(req, res, principal, "DELETE", sessionId, started)) {
       return;
     }
-    const sessionId = header(req, "mcp-session-id");
     if (!sessionId) {
+      await this.auditRejection(principal, "DELETE", 400, null, started, "missing_mcp_session");
       res.writeHead(400);
       res.end();
       return;
     }
     const session = this.store.getMcpSession(sessionId);
     if (!session) {
+      await this.auditRejection(principal, "DELETE", 404, sessionId, started, "unknown_session");
       res.writeHead(404);
       res.end();
       return;
     }
     if (session.userId !== principal.userId) {
+      await this.auditRejection(principal, "DELETE", 403, sessionId, started, "cross_user_session");
       res.writeHead(403);
       res.end();
       return;
@@ -648,7 +696,36 @@ export class McpRouter {
     return { ...payload, result: { ...result, serverInfo } };
   }
 
-  private rejectBadOrigin(req: IncomingMessage, res: ServerResponse): boolean {
+  private async auditRejection(
+    principal: Principal,
+    method: string | null,
+    status: number,
+    mcpSessionId: string | null | undefined,
+    started: number,
+    detail: string,
+  ): Promise<void> {
+    await this.audit.record({
+      ts: Date.now(),
+      userId: principal.userId,
+      sessionId: principal.sessionId,
+      mcpSessionId: mcpSessionId ?? null,
+      type: "mcp.request",
+      actionClass: "other",
+      method,
+      status: String(status),
+      latencyMs: Date.now() - started,
+      detail,
+    });
+  }
+
+  private async rejectBadOrigin(
+    req: IncomingMessage,
+    res: ServerResponse,
+    principal: Principal,
+    method: string,
+    mcpSessionId: string | null | undefined,
+    started: number,
+  ): Promise<boolean> {
     const origin = header(req, "origin");
     if (!origin) {
       return false;
@@ -660,6 +737,7 @@ export class McpRouter {
     if (origin === publicOrigin) {
       return false;
     }
+    await this.auditRejection(principal, method, 403, mcpSessionId, started, "forbidden_origin");
     res.writeHead(403, { "content-type": "application/json" });
     res.end(
       JSON.stringify({
@@ -671,11 +749,15 @@ export class McpRouter {
     return true;
   }
 
-  private checkProtocolVersion(
+  private async checkProtocolVersion(
     req: IncomingMessage,
     res: ServerResponse,
     _initializing: boolean,
-  ): { ok: boolean; version: string } {
+    principal: Principal,
+    method: string,
+    mcpSessionId: string | null | undefined,
+    started: number,
+  ): Promise<{ ok: boolean; version: string }> {
     const raw = header(req, "mcp-protocol-version");
     if (!raw) {
       return {
@@ -684,6 +766,14 @@ export class McpRouter {
       };
     }
     if (!this.config.mcpProtocolVersions.includes(raw)) {
+      await this.auditRejection(
+        principal,
+        method,
+        400,
+        mcpSessionId,
+        started,
+        "unsupported_protocol_version",
+      );
       res.writeHead(400, { "content-type": "application/json" });
       res.end(JSON.stringify({ error: "unsupported_protocol_version" }));
       return { ok: false, version: raw };

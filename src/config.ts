@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { isObject, originFromUrl } from "./util.js";
 import type { AppConfig, UserBackendConfig, UserConfig } from "./types.js";
 
-const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
+const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 export const DEFAULT_RESOURCE_NAME = "Anytype MCP";
 export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
