@@ -99,7 +99,7 @@ body {
   background: var(--surface);
 }
 
-.avatar { width: 32px; height: 32px; object-fit: cover; }
+.avatar { width: 32px; height: 32px; object-fit: cover; flex: none; }
 .avatar-lg { width: 64px; height: 64px; border-radius: 16px; }
 
 .bot-preview {
@@ -203,13 +203,24 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0
 
 table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
 th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-.table-wrap { overflow: auto; }
-.table-actions { margin-top: 1rem; }
-.space-id {
-  max-width: 16rem;
+.table-wrap {
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
+.table-wrap > table { min-width: max-content; }
+.table-wrap th, .table-wrap td { white-space: nowrap; }
+.table-actions { margin-top: 1rem; }
+.cell-user {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cell-user .badge { margin-left: 0; }
 .space-id code {
   display: block;
+  max-width: 16rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -292,6 +303,7 @@ button.danger { color: var(--err); }
   margin-left: 6px;
   padding: 1px 8px;
   border-radius: 999px;
+  white-space: nowrap;
   font-size: 0.75rem;
   background: var(--flash);
   color: var(--accent-dark);
@@ -300,7 +312,7 @@ button.danger { color: var(--err); }
 
 .badge.muted { color: var(--muted); }
 
-.gh-login { font-weight: 600; }
+.gh-login { font-weight: 600; white-space: nowrap; }
 
 .card label.switch, label.switch {
   display: inline-flex;
@@ -312,7 +324,7 @@ button.danger { color: var(--err); }
 label.switch input { width: 18px; height: 18px; accent-color: var(--accent); margin: 0; }
 label.switch span { font-size: 0.85rem; }
 .gh-table label.switch span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-.gh-table select { min-width: 12rem; }
+.gh-table select { min-width: 12rem; max-width: 16rem; }
 .gh-add label.switch.inline { align-self: end; min-height: 44px; }
 .nowrap { white-space: nowrap; }
 .row-actions { text-align: right; }
@@ -323,6 +335,9 @@ label.switch span { font-size: 0.85rem; }
   .card { padding: 18px; }
   .gh-table thead { display: none; }
   .gh-table, .gh-table tbody, .gh-table tr, .gh-table td { display: block; width: 100%; }
+  .table-wrap > .gh-table { min-width: 0; }
+  .table-wrap .gh-table td { white-space: normal; }
+  .gh-table .cell-user { flex-wrap: wrap; }
   .gh-table tr { border-bottom: 1px solid var(--line); padding: 10px 0; }
   .gh-table td { border: 0; padding: 6px 0; }
   .gh-table td[data-label]::before {
@@ -335,6 +350,6 @@ label.switch span { font-size: 0.85rem; }
   .gh-table label.switch span { position: static; width: auto; height: auto; clip: auto; }
   .gh-table td.toggle { display: inline-block; width: auto; margin-right: 24px; }
   .gh-table td.toggle::before { display: none; }
-  .gh-table select { min-width: 0; }
+  .gh-table select { min-width: 0; max-width: 100%; }
   .row-actions { text-align: left; }
 }
