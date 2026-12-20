@@ -28,6 +28,7 @@ export type SpaceControlConfig = {
 };
 
 export type UserConfig = {
+  /** Empty when the account signs in only through GitHub. */
   passwordHash: string;
   apiTokenHashes?: string[];
   displayName?: string;
@@ -58,6 +59,19 @@ export type AdminConfig = {
   passwordHash: string;
 };
 
+export type GithubConfig = {
+  clientId: string;
+  clientSecret: string;
+  /** Lowercased GitHub logins that are always admins and cannot be demoted from the UI. */
+  bootstrapAdmins: string[];
+  /** Keep the username/password forms next to "Continue with GitHub". */
+  allowPasswordFallback: boolean;
+  authorizeUrl: string;
+  tokenUrl: string;
+  apiBaseUrl: string;
+  timeoutMs: number;
+};
+
 export type AppConfig = {
   listen: {
     host: string;
@@ -84,6 +98,8 @@ export type AppConfig = {
   };
   admin: AdminConfig;
   users: Record<string, UserConfig>;
+  /** GitHub sign-in; null when GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET are unset or disabled. */
+  github: GithubConfig | null;
 };
 
 export type JsonRpcId = string | number | null;

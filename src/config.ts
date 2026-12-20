@@ -1,11 +1,19 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { isObject, originFromUrl } from "./util.js";
-import type { AppConfig, UserBackendConfig, UserConfig } from "./types.js";
+import type { AppConfig, GithubConfig, UserBackendConfig, UserConfig } from "./types.js";
 
 const DEFAULT_PROTOCOL_VERSIONS = ["2025-11-25", "2025-03-26", "2024-11-05"];
 export const DEFAULT_RESOURCE_NAME = "Anytype MCP";
 export const DEFAULT_MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+export const DEFAULT_GITHUB_AUTHORIZE_URL = "https://github.com/login/oauth/authorize";
+export const DEFAULT_GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
+export const DEFAULT_GITHUB_API_BASE_URL = "https://api.github.com";
+export const DEFAULT_GITHUB_TIMEOUT_MS = 10_000;
+/** GitHub username rule: alphanumerics and single inner hyphens, at most 39 chars. */
+export const GITHUB_LOGIN_RE = /^[a-z\d](?:[a-z\d]|-(?=[a-z\d])){0,38}$/i;
+
+export type ConfigEnv = Record<string, string | undefined>;
 
 export function defaultConfigPath(): string {
   return process.env["GATEWAY_CONFIG_PATH"] ?? "./config.json";
@@ -22,10 +30,11 @@ export function loadConfig(path = defaultConfigPath()): AppConfig {
   return parseConfig(raw);
 }
 
-export function parseConfig(raw: unknown): AppConfig {
+export function parseConfig(raw: unknown, env: ConfigEnv = process.env): AppConfig {
   if (!isObject(raw)) {
     throw new Error("Config must be a JSON object");
   }
+  const github = parseGithub(raw["github"], env);
   const listenRaw = isObject(raw["listen"]) ? raw["listen"] : {};
   const host =
     typeof listenRaw["host"] === "string" ? listenRaw["host"] : "0.0.0.0";
@@ -52,7 +61,7 @@ export function parseConfig(raw: unknown): AppConfig {
   }
   const users: Record<string, UserConfig> = {};
   for (const [id, value] of Object.entries(usersRaw)) {
-    users[id] = parseUser(id, value);
+    users[id] = parseUser(id, value, github !== null);
   }
 
   const adminRaw = raw["admin"];
@@ -113,7 +122,64 @@ export function parseConfig(raw: unknown): AppConfig {
     },
     admin: { username: adminUsername, passwordHash: adminHash },
     users,
+    github,
   };
+}
+
+function parseGithub(value: unknown, env: ConfigEnv): GithubConfig | null {
+  const block = isObject(value) ? value : {};
+  const clientId = env["GITHUB_CLIENT_ID"]?.trim() ?? "";
+  const clientSecret = env["GITHUB_CLIENT_SECRET"]?.trim() ?? "";
+  if (block["enabled"] === false || !clientId || !clientSecret) {
+    return null;
+  }
+  const bootstrapAdmins = (env["GITHUB_BOOTSTRAP_ADMINS"] ?? "")
+    .split(",")
+    .map((login) => login.trim().toLowerCase())
+    .filter((login) => login.length > 0);
+  for (const login of bootstrapAdmins) {
+    if (!GITHUB_LOGIN_RE.test(login)) {
+      throw new Error(`GITHUB_BOOTSTRAP_ADMINS contains an invalid GitHub login "${login}"`);
+    }
+  }
+  return {
+    clientId,
+    clientSecret,
+    bootstrapAdmins: [...new Set(bootstrapAdmins)],
+    allowPasswordFallback: block["allowPasswordFallback"] !== false,
+    authorizeUrl: githubUrl(
+      "authorizeUrl",
+      env["GITHUB_AUTHORIZE_URL"] ?? block["authorizeUrl"],
+      DEFAULT_GITHUB_AUTHORIZE_URL,
+    ),
+    tokenUrl: githubUrl(
+      "tokenUrl",
+      env["GITHUB_TOKEN_URL"] ?? block["tokenUrl"],
+      DEFAULT_GITHUB_TOKEN_URL,
+    ),
+    apiBaseUrl: githubUrl(
+      "apiBaseUrl",
+      env["GITHUB_API_BASE_URL"] ?? block["apiBaseUrl"],
+      DEFAULT_GITHUB_API_BASE_URL,
+    ).replace(/\/+$/, ""),
+    timeoutMs: intOr(block["timeoutMs"], DEFAULT_GITHUB_TIMEOUT_MS),
+  };
+}
+
+function githubUrl(name: string, value: unknown, fallback: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    return fallback;
+  }
+  const url = value.trim();
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("not http(s)");
+    }
+  } catch {
+    throw new Error(`github.${name} must be an absolute http(s) URL`);
+  }
+  return url;
 }
 
 function intOr(value: unknown, fallback: number): number {
@@ -121,7 +187,7 @@ function intOr(value: unknown, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-function parseUser(id: string, value: unknown): UserConfig {
+function parseUser(id: string, value: unknown, githubEnabled: boolean): UserConfig {
   if (!isObject(value)) {
     throw new Error(`users.${id} must be an object`);
   }
@@ -130,7 +196,7 @@ function parseUser(id: string, value: unknown): UserConfig {
   }
   const passwordHash =
     typeof value["passwordHash"] === "string" ? value["passwordHash"] : "";
-  if (!passwordHash) {
+  if (!passwordHash && !githubEnabled) {
     throw new Error(`users.${id}.passwordHash is required`);
   }
   const apiTokenHashes = Array.isArray(value["apiTokenHashes"])
