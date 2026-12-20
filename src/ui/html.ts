@@ -153,6 +153,16 @@ export function githubDeniedPage(opts: { retryHref: string; failed?: boolean }):
   });
 }
 
+/** Drops one-shot flash query params from the address bar so a reload does not show the banner again. */
+export const CLEAR_FLASH_PARAMS_SCRIPT = `
+  (() => {
+    const url = new URL(location.href);
+    if (!url.searchParams.has("message") && !url.searchParams.has("error")) return;
+    url.searchParams.delete("message");
+    url.searchParams.delete("error");
+    history.replaceState(history.state, "", url.pathname + url.search + url.hash);
+  })();`;
+
 export function dashboardPage(input: {
   userId: string;
   profile: BotProfile;
@@ -290,7 +300,7 @@ export function dashboardPage(input: {
         </form>
       </section>
     `,
-    scripts: `
+    scripts: `${CLEAR_FLASH_PARAMS_SCRIPT}
       document.querySelectorAll("[data-copy]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const id = btn.getAttribute("data-copy");
@@ -414,9 +424,11 @@ function githubUsersSection(github: AdminGithubSection): string {
       return `
         <tr data-login="${login}">
           <td data-label="Utente GitHub">
-            <span class="gh-login">@${login}</span>
-            ${identity.bootstrap ? `<span class="badge">bootstrap</span>` : ""}
-            ${identity.githubIdPinned ? "" : `<span class="badge muted" title="L'ID GitHub verrà fissato al primo accesso">non ancora verificato</span>`}
+            <div class="cell-user">
+              <span class="gh-login">@${login}</span>
+              ${identity.bootstrap ? `<span class="badge">bootstrap</span>` : ""}
+              ${identity.githubIdPinned ? "" : `<span class="badge muted" title="L'ID GitHub verrà fissato al primo accesso">non ancora verificato</span>`}
+            </div>
           </td>
           <td data-label="Account">
             <select data-field="userId" aria-label="Account mappato per @${login}">${accountOptions(identity.userId)}</select>
@@ -549,7 +561,7 @@ export function adminEventsPage(input: {
         <td>${escapeHtml(e.actionClass)}</td>
         <td>${escapeHtml(e.method ?? "")}</td>
         <td>${escapeHtml(e.toolName ?? "")}</td>
-        <td>${escapeHtml(e.spaceId ?? "")}</td>
+        <td class="space-id" title="${escapeHtml(e.spaceId ?? "")}"><code>${escapeHtml(e.spaceId ?? "")}</code></td>
         <td>${escapeHtml(e.status ?? "")}</td>
         <td>${e.latencyMs ?? ""}</td>
       </tr>`,
