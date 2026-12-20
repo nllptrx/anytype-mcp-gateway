@@ -10,7 +10,33 @@ import {
   resolveBearer,
   type Principal,
 } from "../auth/tokens.js";
-import type { AppConfig, SpaceInfo } from "../types.js";
+import {
+  accountChoices,
+  createIdentity,
+  deleteIdentity,
+  IdentityError,
+  serializeIdentity,
+  updateIdentity,
+  type IdentityChange,
+} from "../admin/github-identities.js";
+import {
+  adminCsrfToken,
+  csrfMatches,
+  fetchGithubProfile,
+  GITHUB_COOKIE_PATH,
+  GITHUB_LOGIN_TTL_MS,
+  GITHUB_STATE_COOKIE,
+  githubAuthorizeUrl,
+  githubCallbackUrl,
+  GithubLoginError,
+  GithubLoginStates,
+  purposeFor,
+  sanitizeNext,
+  type GithubLoginPurpose,
+} from "../auth/github.js";
+import { GITHUB_LOGIN_RE } from "../config.js";
+import { randomToken } from "../crypto.js";
+import type { AppConfig, IssuedTokens, SpaceInfo } from "../types.js";
 import { Store } from "../store.js";
 import { McpRouter } from "../mcp/router.js";
 import {
@@ -38,14 +64,17 @@ import {
   adminEventsPage,
   authorizePage,
   dashboardPage,
+  githubDeniedPage,
   loginPage,
   mapEventRow,
+  type LoginPageOptions,
 } from "../ui/html.js";
 import {
   clientIp,
   formatByteSize,
   forwardedProto,
   header,
+  originFromUrl,
   parseCookies,
 } from "../util.js";
 import { BodyLimitError, parseForm, parseJsonBody, readBody } from "./body.js";
@@ -74,6 +103,7 @@ type Ctx = {
   profiles: BotProfileStore;
   mcp: McpRouter;
   loginLimiter: RateLimiter;
+  githubStates: GithubLoginStates;
   req: IncomingMessage;
   res: ServerResponse;
   url: URL;
@@ -91,11 +121,17 @@ export async function startGateway(
   const profiles = new BotProfileStore(config.dataDir, config);
   const mcp = new McpRouter(config, store, audit, profiles);
   const loginLimiter = new RateLimiter(20, 15 * 60 * 1000);
+  const githubStates = new GithubLoginStates();
+  if (config.github) {
+    store.seedGithubIdentities(Object.keys(config.users), config.github.bootstrapAdmins, (login) =>
+      GITHUB_LOGIN_RE.test(login),
+    );
+  }
   const sweep = setInterval(() => store.sweepExpired(), 60_000);
   sweep.unref();
 
   const server = createServer((req, res) => {
-    void handle(req, res, { config, store, audit, profiles, mcp, loginLimiter }).catch((err) => {
+    void handle(req, res, { config, store, audit, profiles, mcp, loginLimiter, githubStates }).catch((err) => {
       if (!res.headersSent) {
         res.writeHead(500, { "content-type": "application/json" });
       }
@@ -139,6 +175,7 @@ async function handle(
     profiles: BotProfileStore;
     mcp: McpRouter;
     loginLimiter: RateLimiter;
+    githubStates: GithubLoginStates;
   },
 ): Promise<void> {
   const host = header(req, "host") ?? "127.0.0.1";
@@ -192,7 +229,15 @@ async function handle(
   }
 
   if (path === "/login" && method === "GET") {
-    html(res, 200, loginPage({ action: "/login" }));
+    html(res, 200, loginPage(loginOptions(ctx, { action: "/login" })));
+    return;
+  }
+  if (path === "/oauth/github/start" && method === "GET") {
+    await handleGithubStart(ctx);
+    return;
+  }
+  if (path === "/oauth/github/callback" && method === "GET") {
+    await handleGithubCallback(ctx);
     return;
   }
   if (path === "/login" && method === "POST") {
@@ -281,7 +326,7 @@ async function handle(
   }
 
   if (path === "/admin/login" && method === "GET") {
-    html(res, 200, loginPage({ action: "/admin/login", admin: true }));
+    html(res, 200, loginPage(loginOptions(ctx, { action: "/admin/login", admin: true })));
     return;
   }
   if (path === "/admin/login" && method === "POST") {
@@ -298,6 +343,15 @@ async function handle(
   }
   if (path === "/admin/api/events" && method === "GET") {
     await handleAdminEventsApi(ctx);
+    return;
+  }
+  if (path === "/admin/api/github-identities" && (method === "GET" || method === "POST")) {
+    await handleGithubIdentitiesApi(ctx, null);
+    return;
+  }
+  const identityPath = /^\/admin\/api\/github-identities\/([^/]+)$/.exec(path);
+  if (identityPath && (method === "PATCH" || method === "DELETE")) {
+    await handleGithubIdentitiesApi(ctx, decodeURIComponent(identityPath[1] ?? ""));
     return;
   }
 
@@ -342,9 +396,13 @@ async function handleMcp(ctx: Ctx): Promise<void> {
 }
 
 async function handleUserLogin(ctx: Ctx, mode: "html" | "json"): Promise<void> {
+  if (!passwordLoginAllowed(ctx)) {
+    json(ctx.res, 403, { error: "password_login_disabled" });
+    return;
+  }
   if (!ctx.loginLimiter.allow(`user:${ctx.ip ?? "unknown"}`)) {
     if (mode === "html") {
-      html(ctx.res, 429, loginPage({ action: "/login", error: "Too many attempts. Try again later." }));
+      html(ctx.res, 429, loginPage(loginOptions(ctx, { action: "/login", error: "Too many attempts. Try again later." })));
     } else {
       json(ctx.res, 429, { error: "rate_limited" });
     }
@@ -366,7 +424,17 @@ async function handleUserLogin(ctx: Ctx, mode: "html" | "json"): Promise<void> {
       detail: "invalid credentials",
     });
     if (mode === "html") {
-      html(ctx.res, 401, loginPage({ action: "/login", error: "Invalid username or password." }));
+      html(
+        ctx.res,
+        401,
+        loginPage(
+          loginOptions(ctx, {
+            action: "/login",
+            error: "Invalid username or password.",
+            next: sanitizeNext(creds.next) ?? undefined,
+          }),
+        ),
+      );
     } else {
       json(ctx.res, 401, { error: "invalid_credentials" });
     }
@@ -401,18 +469,27 @@ async function handleUserLogin(ctx: Ctx, mode: "html" | "json"): Promise<void> {
     });
     return;
   }
-  if (creds.next?.startsWith("/authorize")) {
-    redirect(ctx.res, creds.next);
+  await continueAfterLogin(ctx, creds.username, tokens, creds.next);
+}
+
+async function continueAfterLogin(
+  ctx: Ctx,
+  userId: string,
+  tokens: IssuedTokens,
+  next: string | undefined,
+): Promise<void> {
+  if (next?.startsWith("/authorize")) {
+    redirect(ctx.res, next);
     return;
   }
-  const profile = await ctx.profiles.get(creds.username);
+  const profile = await ctx.profiles.get(userId);
   html(
     ctx.res,
     200,
     dashboardPage({
-      userId: creds.username,
+      userId,
       profile,
-      sessions: ctx.store.listAuthSessions(creds.username),
+      sessions: ctx.store.listAuthSessions(userId),
       issued: {
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
@@ -421,7 +498,7 @@ async function handleUserLogin(ctx: Ctx, mode: "html" | "json"): Promise<void> {
       },
       mcpUrl: `${ctx.config.publicBaseUrl}/mcp`,
       maxUploadBytes: ctx.config.maxUploadBytes,
-      spaces: await loadSpaces(ctx, creds.username),
+      spaces: await loadSpaces(ctx, userId),
     }),
   );
 }
@@ -590,11 +667,13 @@ async function handleAuthorize(ctx: Ctx): Promise<void> {
     html(
       ctx.res,
       200,
-      loginPage({
-        action: "/login",
-        next: `/authorize?${ctx.url.searchParams.toString()}`,
-        hint: "Sign in to authorize this MCP client.",
-      }),
+      loginPage(
+        loginOptions(ctx, {
+          action: "/login",
+          next: `/authorize?${ctx.url.searchParams.toString()}`,
+          hint: "Sign in to authorize this MCP client.",
+        }),
+      ),
     );
     return;
   }
@@ -1079,6 +1158,10 @@ async function handleResetName(ctx: Ctx): Promise<void> {
 }
 
 async function handleAdminLogin(ctx: Ctx): Promise<void> {
+  if (!passwordLoginAllowed(ctx)) {
+    json(ctx.res, 403, { error: "password_login_disabled" });
+    return;
+  }
   if (!ctx.loginLimiter.allow(`admin:${ctx.ip ?? "unknown"}`)) {
     json(ctx.res, 429, { error: "rate_limited" });
     return;
@@ -1106,26 +1189,17 @@ async function handleAdminLogin(ctx: Ctx): Promise<void> {
     html(
       ctx.res,
       401,
-      loginPage({
-        action: "/admin/login",
-        admin: true,
-        error: "Invalid admin credentials.",
-      }),
+      loginPage(
+        loginOptions(ctx, {
+          action: "/admin/login",
+          admin: true,
+          error: "Invalid admin credentials.",
+        }),
+      ),
     );
     return;
   }
-  const { randomToken } = await import("../crypto.js");
-  const token = randomToken();
-  ctx.store.createAdminSession({
-    username: ctx.config.admin.username,
-    token,
-    ttlMs: ctx.config.adminSessionTtlSeconds * 1000,
-  });
-  setCookie(ctx.res, ADMIN_COOKIE, token, {
-    maxAge: ctx.config.adminSessionTtlSeconds,
-    secure: ctx.secure,
-    path: "/admin",
-  });
+  startAdminSession(ctx, ctx.config.admin.username);
   await ctx.audit.record({
     ts: Date.now(),
     userId: ctx.config.admin.username,
@@ -1169,6 +1243,16 @@ async function handleAdminPage(ctx: Ctx): Promise<void> {
     200,
     adminEventsPage({
       events: rows,
+      admin: adminLabel(admin.username),
+      github: ctx.config.github
+        ? {
+            identities: ctx.store
+              .listGithubIdentities()
+              .map((identity) => serializeIdentity(ctx.config, identity)),
+            accounts: accountChoices(ctx.config),
+            csrfToken: adminCsrfToken(admin.token),
+          }
+        : undefined,
       users: Object.keys(ctx.config.users),
       filter: {
         user: ctx.url.searchParams.get("user") ?? undefined,
@@ -1227,7 +1311,9 @@ function resolveUser(ctx: Ctx): Principal | null {
   return { ...resolved, via: "cookie" };
 }
 
-function resolveAdmin(ctx: Ctx): { id: string; username: string } | null {
+const GITHUB_ADMIN_PREFIX = "github:";
+
+function resolveAdmin(ctx: Ctx): { id: string; username: string; token: string } | null {
   const cookies = parseCookies(header(ctx.req, "cookie"));
   const token = cookies[ADMIN_COOKIE] ?? parseBearer(ctx.req);
   if (!token) {
@@ -1237,10 +1323,304 @@ function resolveAdmin(ctx: Ctx): { id: string; username: string } | null {
   if (!session || session.revokedAt != null || session.expiresAt < Date.now()) {
     return null;
   }
-  if (session.username !== ctx.config.admin.username) {
+  if (session.username === ctx.config.admin.username) {
+    return { id: session.id, username: session.username, token };
+  }
+  if (!ctx.config.github || !session.username.startsWith(GITHUB_ADMIN_PREFIX)) {
     return null;
   }
-  return session;
+  const identity = ctx.store.getGithubIdentity(session.username.slice(GITHUB_ADMIN_PREFIX.length));
+  if (!identity || !identity.enabled || !identity.isAdmin) {
+    return null;
+  }
+  return { id: session.id, username: session.username, token };
+}
+
+function adminLabel(username: string): string {
+  return username.startsWith(GITHUB_ADMIN_PREFIX)
+    ? `@${username.slice(GITHUB_ADMIN_PREFIX.length)}`
+    : "admin";
+}
+
+function startAdminSession(ctx: Ctx, username: string): void {
+  const token = randomToken();
+  ctx.store.createAdminSession({
+    username,
+    token,
+    ttlMs: ctx.config.adminSessionTtlSeconds * 1000,
+  });
+  setCookie(ctx.res, ADMIN_COOKIE, token, {
+    maxAge: ctx.config.adminSessionTtlSeconds,
+    secure: ctx.secure,
+    path: "/admin",
+  });
+}
+
+function passwordLoginAllowed(ctx: Ctx): boolean {
+  return !ctx.config.github || ctx.config.github.allowPasswordFallback;
+}
+
+function loginOptions(ctx: Ctx, base: LoginPageOptions): LoginPageOptions {
+  const github = ctx.config.github;
+  if (!github) {
+    return base;
+  }
+  const next = base.next ?? (base.admin ? "/admin" : "/");
+  return {
+    ...base,
+    github: { href: `/oauth/github/start?${new URLSearchParams({ next }).toString()}` },
+    passwordForm:
+      github.allowPasswordFallback &&
+      (base.admin || Object.values(ctx.config.users).some((user) => user.passwordHash)),
+  };
+}
+
+async function handleGithubStart(ctx: Ctx): Promise<void> {
+  const github = ctx.config.github;
+  if (!github) {
+    json(ctx.res, 404, { error: "not_found" });
+    return;
+  }
+  if (!ctx.loginLimiter.allow(`github:start:${ctx.ip ?? "unknown"}`)) {
+    json(ctx.res, 429, { error: "rate_limited" });
+    return;
+  }
+  const next = sanitizeNext(ctx.url.searchParams.get("next"));
+  if (!next) {
+    json(ctx.res, 400, { error: "invalid_request", error_description: "next must be a same-origin gateway path" });
+    return;
+  }
+  const pending = ctx.githubStates.create(next, purposeFor(next));
+  setCookie(ctx.res, GITHUB_STATE_COOKIE, pending.binding, {
+    maxAge: GITHUB_LOGIN_TTL_MS / 1000,
+    secure: githubCookieSecure(ctx),
+    path: GITHUB_COOKIE_PATH,
+    sameSite: "Lax",
+  });
+  ctx.res.setHeader("cache-control", "no-store");
+  redirect(
+    ctx.res,
+    githubAuthorizeUrl(github, {
+      state: pending.state,
+      challenge: pending.challenge,
+      redirectUri: githubCallbackUrl(ctx.config.publicBaseUrl),
+    }),
+  );
+}
+
+function githubCookieSecure(ctx: Ctx): boolean {
+  return ctx.secure || ctx.config.publicBaseUrl.startsWith("https:");
+}
+
+async function handleGithubCallback(ctx: Ctx): Promise<void> {
+  const github = ctx.config.github;
+  if (!github) {
+    json(ctx.res, 404, { error: "not_found" });
+    return;
+  }
+  ctx.res.setHeader("cache-control", "no-store");
+  ctx.res.setHeader("referrer-policy", "no-referrer");
+  if (!ctx.loginLimiter.allow(`github:callback:${ctx.ip ?? "unknown"}`)) {
+    json(ctx.res, 429, { error: "rate_limited" });
+    return;
+  }
+  const binding = parseCookies(header(ctx.req, "cookie"))[GITHUB_STATE_COOKIE];
+  clearCookie(ctx.res, GITHUB_STATE_COOKIE, githubCookieSecure(ctx), GITHUB_COOKIE_PATH);
+  const q = ctx.url.searchParams;
+  let purpose: GithubLoginPurpose = "user";
+  try {
+    const pending = ctx.githubStates.take(q.get("state") ?? "", binding);
+    purpose = pending.purpose;
+    if (q.get("error")) {
+      throw new GithubLoginError("authorization_declined");
+    }
+    const code = q.get("code");
+    if (!code) {
+      throw new GithubLoginError("missing_code");
+    }
+    const profile = await fetchGithubProfile(github, {
+      code,
+      verifier: pending.verifier,
+      redirectUri: githubCallbackUrl(ctx.config.publicBaseUrl),
+    });
+    const identity = ctx.store.getGithubIdentity(profile.login);
+    const denial = !identity
+      ? "unknown_identity"
+      : !identity.enabled
+        ? "identity_disabled"
+        : identity.githubId !== null && identity.githubId !== profile.id
+          ? "github_id_mismatch"
+          : identity.githubId === null && ctx.store.getGithubIdentityByGithubId(profile.id)
+            ? "github_id_conflict"
+            : pending.purpose === "admin" && !identity.isAdmin
+              ? "not_admin"
+              : pending.purpose === "user" &&
+                  !(identity.userId && Object.hasOwn(ctx.config.users, identity.userId))
+                ? "unmapped_identity"
+                : null;
+    if (!identity || denial) {
+      await denyGithubLogin(ctx, pending.purpose, denial ?? "unknown_identity", profile.login);
+      return;
+    }
+    ctx.store.recordGithubLogin(identity.id, profile.id);
+    if (pending.purpose === "admin") {
+      const username = `${GITHUB_ADMIN_PREFIX}${identity.githubLogin}`;
+      startAdminSession(ctx, username);
+      await ctx.audit.record({
+        ts: Date.now(),
+        userId: username,
+        type: "admin.login",
+        actionClass: "auth",
+        status: "200",
+        ip: ctx.ip,
+        detail: "github",
+      });
+      redirect(ctx.res, "/admin");
+      return;
+    }
+    const userId = identity.userId as string;
+    const tokens = issueSessionTokens(ctx.store, ctx.config, {
+      userId,
+      kind: "login",
+      userAgent: header(ctx.req, "user-agent"),
+      ip: ctx.ip,
+    });
+    await ctx.audit.record({
+      ts: Date.now(),
+      userId,
+      sessionId: tokens.sessionId,
+      type: "auth.login",
+      actionClass: "auth",
+      status: "200",
+      ip: ctx.ip,
+      detail: JSON.stringify({ via: "github", github_login: identity.githubLogin }),
+    });
+    setCookie(ctx.res, USER_COOKIE, tokens.accessToken, {
+      maxAge: ctx.config.accessTokenTtlSeconds,
+      secure: ctx.secure,
+    });
+    await continueAfterLogin(ctx, userId, tokens, pending.next);
+  } catch (err) {
+    if (!(err instanceof GithubLoginError)) {
+      throw err;
+    }
+    await ctx.audit.record({
+      ts: Date.now(),
+      type: "auth.github.failed",
+      actionClass: "auth",
+      status: "400",
+      ip: ctx.ip,
+      detail: JSON.stringify({ reason: err.reason, purpose }),
+    });
+    html(ctx.res, 400, githubDeniedPage({ retryHref: purpose === "admin" ? "/admin/login" : "/login", failed: true }));
+  }
+}
+
+async function denyGithubLogin(
+  ctx: Ctx,
+  purpose: GithubLoginPurpose,
+  reason: string,
+  githubLogin: string,
+): Promise<void> {
+  await ctx.audit.record({
+    ts: Date.now(),
+    type: "auth.github.denied",
+    actionClass: "auth",
+    status: "403",
+    ip: ctx.ip,
+    detail: JSON.stringify({ reason, purpose, github_login: githubLogin }),
+  });
+  html(ctx.res, 403, githubDeniedPage({ retryHref: purpose === "admin" ? "/admin/login" : "/login" }));
+}
+
+function sameOriginRequest(ctx: Ctx): boolean {
+  const allowed = new Set([
+    originFromUrl(ctx.config.publicBaseUrl),
+    ...ctx.config.allowedOrigins.map((origin) => originFromUrl(origin)),
+  ]);
+  const origin = header(ctx.req, "origin");
+  if (origin) {
+    return allowed.has(originFromUrl(origin));
+  }
+  const referer = header(ctx.req, "referer");
+  return Boolean(referer) && allowed.has(originFromUrl(referer ?? ""));
+}
+
+async function handleGithubIdentitiesApi(ctx: Ctx, login: string | null): Promise<void> {
+  const admin = resolveAdmin(ctx);
+  if (!admin) {
+    json(ctx.res, 401, { error: "unauthorized" });
+    return;
+  }
+  if (!ctx.config.github) {
+    json(ctx.res, 404, { error: "github_not_configured" });
+    return;
+  }
+  const method = ctx.req.method ?? "GET";
+  if (method === "GET") {
+    json(ctx.res, 200, {
+      identities: ctx.store.listGithubIdentities().map((identity) => serializeIdentity(ctx.config, identity)),
+      accounts: accountChoices(ctx.config),
+      bootstrapAdmins: ctx.config.github.bootstrapAdmins,
+    });
+    return;
+  }
+  if (!sameOriginRequest(ctx)) {
+    json(ctx.res, 403, { error: "cross_origin", error_description: "Richiesta non consentita da questa origine." });
+    return;
+  }
+  if (!csrfMatches(admin.token, header(ctx.req, "x-csrf-token"))) {
+    json(ctx.res, 403, { error: "invalid_csrf", error_description: "Token CSRF mancante o non valido. Ricarica la pagina." });
+    return;
+  }
+  const body = method === "DELETE" ? {} : await readJsonOrForm(ctx);
+  if (!body) {
+    return;
+  }
+  let change: IdentityChange;
+  try {
+    change =
+      method === "POST"
+        ? createIdentity(ctx.store, ctx.config, body)
+        : method === "PATCH"
+          ? updateIdentity(ctx.store, ctx.config, login ?? "", body)
+          : deleteIdentity(ctx.store, ctx.config, login ?? "");
+  } catch (err) {
+    if (!(err instanceof IdentityError)) {
+      throw err;
+    }
+    json(ctx.res, err.status, { error: err.code, error_description: err.message });
+    return;
+  }
+  const revokedSessions = change.revokeUserId ? ctx.store.revokeUserSessions(change.revokeUserId) : 0;
+  const subject = change.after ?? change.before;
+  if (change.revokeAdmin && subject) {
+    ctx.store.revokeAdminSessionsByUsername(`${GITHUB_ADMIN_PREFIX}${subject.githubLogin}`);
+  }
+  const action = method === "POST" ? "create" : method === "PATCH" ? "update" : "delete";
+  await ctx.audit.record({
+    ts: Date.now(),
+    userId: admin.username,
+    type: `admin.identity.${action}`,
+    actionClass: "write",
+    status: method === "POST" ? "201" : "200",
+    ip: ctx.ip,
+    detail: JSON.stringify({
+      github_login: subject?.githubLogin ?? null,
+      before: change.before && identityAuditView(change.before),
+      after: change.after && identityAuditView(change.after),
+      revoked_sessions: revokedSessions,
+      revoked_user_id: change.revokeUserId,
+    }),
+  });
+  json(ctx.res, method === "POST" ? 201 : 200, {
+    identity: change.after ? serializeIdentity(ctx.config, change.after) : null,
+    revokedSessions,
+  });
+}
+
+function identityAuditView(identity: { userId: string | null; enabled: boolean; isAdmin: boolean }) {
+  return { user_id: identity.userId, enabled: identity.enabled, is_admin: identity.isAdmin };
 }
 
 async function requireUser(
