@@ -133,20 +133,40 @@ function parseGithub(value: unknown, env: ConfigEnv): GithubConfig | null {
   if (block["enabled"] === false || !clientId || !clientSecret) {
     return null;
   }
-  const bootstrapAdmins = (env["GITHUB_BOOTSTRAP_ADMINS"] ?? "")
-    .split(",")
-    .map((login) => login.trim().toLowerCase())
-    .filter((login) => login.length > 0);
-  for (const login of bootstrapAdmins) {
-    if (!GITHUB_LOGIN_RE.test(login)) {
-      throw new Error(`GITHUB_BOOTSTRAP_ADMINS contains an invalid GitHub login "${login}"`);
+  const bootstrapAdmins: string[] = [];
+  const bootstrapAdminIds: Record<string, string> = {};
+  for (const entry of (env["GITHUB_BOOTSTRAP_ADMINS"] ?? "").split(",")) {
+    const [rawLogin = "", rawId, ...rest] = entry.trim().split(":");
+    const login = rawLogin.trim().toLowerCase();
+    if (!login && rawId === undefined) {
+      continue;
     }
+    if (!GITHUB_LOGIN_RE.test(login) || rest.length > 0) {
+      throw new Error(`GITHUB_BOOTSTRAP_ADMINS contains an invalid entry "${entry.trim()}" (expected login or login:numericId)`);
+    }
+    if (rawId !== undefined) {
+      if (!/^[1-9]\d{0,15}$/.test(rawId.trim())) {
+        throw new Error(`GITHUB_BOOTSTRAP_ADMINS entry "${entry.trim()}" has an invalid GitHub numeric id`);
+      }
+      bootstrapAdminIds[login] = rawId.trim();
+    }
+    if (!bootstrapAdmins.includes(login)) {
+      bootstrapAdmins.push(login);
+    }
+  }
+  const allowPasswordFallback = block["allowPasswordFallback"] !== false;
+  if (!allowPasswordFallback && bootstrapAdmins.length === 0) {
+    throw new Error(
+      "github.allowPasswordFallback=false requires GITHUB_BOOTSTRAP_ADMINS, otherwise no administrator could sign in",
+    );
   }
   return {
     clientId,
     clientSecret,
-    bootstrapAdmins: [...new Set(bootstrapAdmins)],
-    allowPasswordFallback: block["allowPasswordFallback"] !== false,
+    bootstrapAdmins,
+    bootstrapAdminIds,
+    seedUsers: block["seedUsers"] !== false,
+    allowPasswordFallback,
     authorizeUrl: githubUrl(
       "authorizeUrl",
       env["GITHUB_AUTHORIZE_URL"] ?? block["authorizeUrl"],

@@ -123,9 +123,13 @@ export async function startGateway(
   const loginLimiter = new RateLimiter(20, 15 * 60 * 1000);
   const githubStates = new GithubLoginStates();
   if (config.github) {
-    store.seedGithubIdentities(Object.keys(config.users), config.github.bootstrapAdmins, (login) =>
-      GITHUB_LOGIN_RE.test(login),
-    );
+    store.seedGithubIdentities({
+      userIds: Object.keys(config.users),
+      seedUsers: config.github.seedUsers,
+      bootstrapAdmins: config.github.bootstrapAdmins,
+      bootstrapAdminIds: config.github.bootstrapAdminIds,
+      isValidLogin: (login) => GITHUB_LOGIN_RE.test(login),
+    });
   }
   const sweep = setInterval(() => store.sweepExpired(), 60_000);
   sweep.unref();
@@ -1435,9 +1439,11 @@ async function handleGithubCallback(ctx: Ctx): Promise<void> {
   clearCookie(ctx.res, GITHUB_STATE_COOKIE, githubCookieSecure(ctx), GITHUB_COOKIE_PATH);
   const q = ctx.url.searchParams;
   let purpose: GithubLoginPurpose = "user";
+  let next: string | undefined;
   try {
     const pending = ctx.githubStates.take(q.get("state") ?? "", binding);
     purpose = pending.purpose;
+    next = pending.next;
     if (q.get("error")) {
       throw new GithubLoginError("authorization_declined");
     }
@@ -1466,7 +1472,7 @@ async function handleGithubCallback(ctx: Ctx): Promise<void> {
                 ? "unmapped_identity"
                 : null;
     if (!identity || denial) {
-      await denyGithubLogin(ctx, pending.purpose, denial ?? "unknown_identity", profile.login);
+      await denyGithubLogin(ctx, pending.purpose, denial ?? "unknown_identity", profile.login, pending.next);
       return;
     }
     ctx.store.recordGithubLogin(identity.id, profile.id);
@@ -1519,7 +1525,7 @@ async function handleGithubCallback(ctx: Ctx): Promise<void> {
       ip: ctx.ip,
       detail: JSON.stringify({ reason: err.reason, purpose }),
     });
-    html(ctx.res, 400, githubDeniedPage({ retryHref: purpose === "admin" ? "/admin/login" : "/login", failed: true }));
+    html(ctx.res, 400, githubDeniedPage({ retryHref: retryHref(purpose, next), failed: true }));
   }
 }
 
@@ -1528,6 +1534,7 @@ async function denyGithubLogin(
   purpose: GithubLoginPurpose,
   reason: string,
   githubLogin: string,
+  next: string,
 ): Promise<void> {
   await ctx.audit.record({
     ts: Date.now(),
@@ -1537,7 +1544,14 @@ async function denyGithubLogin(
     ip: ctx.ip,
     detail: JSON.stringify({ reason, purpose, github_login: githubLogin }),
   });
-  html(ctx.res, 403, githubDeniedPage({ retryHref: purpose === "admin" ? "/admin/login" : "/login" }));
+  html(ctx.res, 403, githubDeniedPage({ retryHref: retryHref(purpose, next) }));
+}
+
+function retryHref(purpose: GithubLoginPurpose, next: string | undefined): string {
+  if (purpose === "admin") {
+    return "/admin/login";
+  }
+  return next?.startsWith("/authorize") ? next : "/login";
 }
 
 function sameOriginRequest(ctx: Ctx): boolean {

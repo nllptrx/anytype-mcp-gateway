@@ -256,15 +256,23 @@ export class Store {
   }
 
   /**
-   * Boot-time seeding. Each config user key is offered once as a GitHub login
-   * mapped to itself, so later admin edits (including deletes) are never undone.
-   * Bootstrap admins are re-asserted as enabled admins on every boot.
+   * Boot-time seeding. With seedUsers, each config user key is offered once as
+   * a GitHub login mapped to itself, so later admin edits (including deletes)
+   * are never undone. Bootstrap admins are re-asserted as enabled admins on
+   * every boot, and their GitHub id is pinned when one is configured.
    */
-  seedGithubIdentities(userIds: string[], bootstrapAdmins: string[], isValidLogin: (login: string) => boolean): void {
+  seedGithubIdentities(input: {
+    userIds: string[];
+    seedUsers: boolean;
+    bootstrapAdmins: string[];
+    bootstrapAdminIds: Record<string, string>;
+    isValidLogin: (login: string) => boolean;
+  }): void {
     const now = Date.now();
-    const userByLogin = new Map(userIds.map((id) => [id.toLowerCase(), id]));
+    const { bootstrapAdmins, bootstrapAdminIds, isValidLogin } = input;
+    const userByLogin = new Map(input.userIds.map((id) => [id.toLowerCase(), id]));
     this.transaction(() => {
-      for (const [login, userId] of userByLogin) {
+      for (const [login, userId] of input.seedUsers ? userByLogin : new Map<string, string>()) {
         if (!isValidLogin(login)) {
           continue;
         }
@@ -294,6 +302,15 @@ export class Store {
              WHERE github_login = ? AND (is_admin = 0 OR enabled = 0)`,
           )
           .run(now, login);
+        const pinnedId = bootstrapAdminIds[login];
+        if (pinnedId) {
+          this.db
+            .prepare(
+              `UPDATE OR IGNORE github_identities SET github_id = ?, updated_at = ?
+               WHERE github_login = ? AND (github_id IS NULL OR github_id != ?)`,
+            )
+            .run(pinnedId, now, login, pinnedId);
+        }
         this.db
           .prepare(`INSERT OR IGNORE INTO github_seeded_logins (github_login, seeded_at) VALUES (?, ?)`)
           .run(login, now);

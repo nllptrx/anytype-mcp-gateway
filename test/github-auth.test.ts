@@ -231,6 +231,20 @@ describe("github login flow", () => {
     assert.equal(env.gateway.store.getGithubIdentity("alessandro")?.githubId, "101");
   });
 
+  it("sends a failed consent login back to the original authorization request", async () => {
+    const authorizePath = `/authorize?${new URLSearchParams({
+      response_type: "code",
+      client_id: "loopback-client",
+      redirect_uri: "http://127.0.0.1:9/callback",
+      code_challenge: pkceS256(randomToken()),
+      code_challenge_method: "S256",
+    }).toString()}`;
+    const flow = await githubLogin(env, { id: 556, login: "stranger-two" }, authorizePath);
+    assert.equal(flow.callback.status, 403);
+    const html = await flow.callback.text();
+    assert.ok(html.includes(`href="${authorizePath.replaceAll("&", "&amp;")}"`));
+  });
+
   it("rejects a tampered state, a missing state cookie and a replayed state", async () => {
     const tampered = await githubLogin(env, ALESSANDRO, "/login", { tamperState: true });
     assert.equal(tampered.callback.status, 400);
@@ -257,7 +271,9 @@ describe("github login flow", () => {
 describe("github password fallback disabled", () => {
   let env: TestEnv;
   before(async () => {
-    env = await startTestEnv({ github: { block: { allowPasswordFallback: false } } });
+    env = await startTestEnv({
+      github: { bootstrapAdmins: "octo-admin", block: { allowPasswordFallback: false } },
+    });
   });
   after(async () => {
     await env?.close();
@@ -300,11 +316,13 @@ describe("github identity seeding", () => {
   });
 
   const reseed = () =>
-    env.gateway.store.seedGithubIdentities(
-      Object.keys(env.config.users),
-      env.config.github?.bootstrapAdmins ?? [],
-      () => true,
-    );
+    env.gateway.store.seedGithubIdentities({
+      userIds: Object.keys(env.config.users),
+      seedUsers: true,
+      bootstrapAdmins: env.config.github?.bootstrapAdmins ?? [],
+      bootstrapAdminIds: env.config.github?.bootstrapAdminIds ?? {},
+      isValidLogin: () => true,
+    });
 
   it("maps every config user to the same-named GitHub login and marks bootstrap admins", () => {
     const rows = env.gateway.store.listGithubIdentities();
@@ -335,5 +353,46 @@ describe("github identity seeding", () => {
     const boot = store.getGithubIdentity("octo-admin");
     assert.equal(boot?.isAdmin, true);
     assert.equal(boot?.enabled, true);
+  });
+});
+
+describe("github deliberate enrollment", () => {
+  let env: TestEnv;
+  before(async () => {
+    env = await startTestEnv({
+      github: { bootstrapAdmins: "octo-admin:900,alessandro", block: { seedUsers: false } },
+    });
+  });
+  after(async () => {
+    await env?.close();
+  });
+
+  it("seeds only bootstrap admins and pins their configured GitHub id", () => {
+    const rows = env.gateway.store.listGithubIdentities();
+    assert.deepEqual(
+      rows.map((r) => [r.githubLogin, r.userId, r.githubId, r.isAdmin]),
+      [
+        ["alessandro", "alessandro", null, true],
+        ["octo-admin", null, "900", true],
+      ],
+    );
+  });
+
+  it("keeps config users without an approved mapping out of GitHub login", async () => {
+    const flow = await githubLogin(env, { id: 102, login: "valentina" }, "/login");
+    assert.equal(flow.callback.status, 403);
+    const password = await fetch(`${env.url}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "valentina", password: env.passwords.valentina }),
+    });
+    assert.equal(password.status, 200);
+  });
+
+  it("refuses a bootstrap admin login whose GitHub id does not match the pinned one", async () => {
+    const takeover = await githubLogin(env, { id: 901, login: "octo-admin" }, "/admin");
+    assert.equal(takeover.callback.status, 403);
+    const real = await githubLogin(env, { id: 900, login: "octo-admin" }, "/admin");
+    assert.equal(real.callback.status, 302);
   });
 });

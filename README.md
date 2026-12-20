@@ -160,24 +160,25 @@ Generate a client secret. The gateway only requests the `read:user` scope, uses 
 | --- | --- |
 | `GITHUB_CLIENT_ID` | OAuth App client id. Required to turn GitHub login on. |
 | `GITHUB_CLIENT_SECRET` | OAuth App client secret. Required. Never logged. |
-| `GITHUB_BOOTSTRAP_ADMINS` | Comma-separated GitHub logins (e.g. `nllptrx`) that are always admins. They are re-asserted at every boot and cannot be disabled, demoted or removed from the UI. |
+| `GITHUB_BOOTSTRAP_ADMINS` | Comma-separated GitHub logins (e.g. `nllptrx`) that are always admins. They are re-asserted at every boot and cannot be disabled, demoted or removed from the UI. Write `login:id` (e.g. `nllptrx:1234567`, id from `https://api.github.com/users/<login>`) to pin the GitHub numeric id up front instead of on first login. |
 | `GITHUB_AUTHORIZE_URL`, `GITHUB_TOKEN_URL`, `GITHUB_API_BASE_URL` | Optional overrides of the GitHub endpoints (tests use a local fake). |
 
 Optional `config.json` block:
 
 ```json
-"github": { "enabled": true, "allowPasswordFallback": true }
+"github": { "enabled": true, "allowPasswordFallback": true, "seedUsers": true }
 ```
 
 - `enabled: false` turns GitHub login off even if the variables are set.
-- `allowPasswordFallback: false` hides the password forms and makes `POST /login`, `/auth/login` and `/admin/login` return `403`. Static API tokens keep working.
+- `allowPasswordFallback: false` hides the password forms and makes `POST /login`, `/auth/login` and `/admin/login` return `403`. Static API tokens keep working. It requires at least one `GITHUB_BOOTSTRAP_ADMINS` entry, so an administrator can always sign in.
+- `seedUsers: false` skips the automatic mapping of `config.users` keys described below: only bootstrap admins are created, and every other GitHub login is enrolled deliberately from the admin UI.
 - With GitHub on, `users.<id>.passwordHash` becomes optional (GitHub-only accounts).
 
 ### 3. Who can sign in
 
 The SQLite table `github_identities` maps **one GitHub login to one account** (a key of `config.users`):
 
-- At boot every key of `config.users` is offered once as a GitHub login mapped to itself (`nllptrx` → `nllptrx`, `vntcpt` → `vntcpt`). Later admin edits, deletes included, are never undone. **If a config key is not the GitHub login of that person, disable or remap it in the admin UI before turning GitHub on.**
+- At boot every key of `config.users` is offered once as a GitHub login mapped to itself (`nllptrx` → `nllptrx`, `vntcpt` → `vntcpt`). Later admin edits, deletes included, are never undone. **This trusts that each key is the GitHub login of that person**: whoever owns that GitHub username and signs in first gets the account. If that is not guaranteed, set `seedUsers: false` and enroll logins from the admin UI instead.
 - The first successful login pins the GitHub numeric id. A different GitHub account that later takes over the same login (rename) is refused.
 - Unknown, disabled or unmapped logins see one generic “Accesso non consentito” page; the attempt is audited as `auth.github.denied`. State/PKCE failures are audited as `auth.github.failed`.
 - `/admin` via GitHub requires an enabled identity with the admin flag. The config `admin` password login keeps working.

@@ -64,6 +64,10 @@ export type GithubConfig = {
   clientSecret: string;
   /** Lowercased GitHub logins that are always admins and cannot be demoted from the UI. */
   bootstrapAdmins: string[];
+  /** Optional GitHub numeric ids pinned for bootstrap admins (`login:id` in GITHUB_BOOTSTRAP_ADMINS). */
+  bootstrapAdminIds: Record<string, string>;
+  /** Offer every config.users key once as an enabled same-named GitHub login. */
+  seedUsers: boolean;
   /** Keep the username/password forms next to "Continue with GitHub". */
   allowPasswordFallback: boolean;
   authorizeUrl: string;
