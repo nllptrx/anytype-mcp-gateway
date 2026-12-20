@@ -146,6 +146,19 @@ describe("admin github identities API", () => {
     assert.equal(env.gateway.store.getGithubIdentity("octo-admin")?.isAdmin, true);
   });
 
+  it("rejects an opaque Origin and malformed login paths", async () => {
+    const opaque = await api(env, admin, "POST", "", { login: "nullorigin" }, { origin: "null" });
+    assert.equal(opaque.status, 403);
+    const malformed = await api(env, admin, "DELETE", "/%zz");
+    assert.equal(malformed.status, 400);
+  });
+
+  it("forbids framing admin pages", async () => {
+    const res = await fetch(`${env.url}/admin`, { headers: { cookie: admin.cookie } });
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    assert.match(res.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  });
+
   it("returns 404 for unknown identities", async () => {
     const res = await api(env, admin, "PATCH", "/nobody-here", { enabled: false });
     assert.equal(res.status, 404);

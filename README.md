@@ -195,7 +195,7 @@ A completed GitHub login creates the same session as the password login (`login`
 | `PATCH /admin/api/github-identities/:login` | `{ userId?, isAdmin?, enabled? }` (`userId: null` = admin-only identity) |
 | `DELETE /admin/api/github-identities/:login` | Remove an identity. |
 
-Mutations need a same-origin `Origin`/`Referer` (`publicBaseUrl` or `allowedOrigins`) and the `X-CSRF-Token` shown on the admin page. The last enabled GitHub admin and bootstrap admins cannot be removed or disabled. Disabling an identity, changing its account or removing it revokes that account's interactive sessions, access/refresh tokens and MCP sessions (static API tokens from config are unaffected). Every change is audited as `admin.identity.create|update|delete`.
+Mutations need a same-origin `Origin`/`Referer` (`publicBaseUrl` or `allowedOrigins`) and the `X-CSRF-Token` shown on the admin page. The last enabled GitHub admin and bootstrap admins cannot be removed or disabled. Disabling an identity, changing its account or removing it revokes that account's interactive sessions, access/refresh tokens and MCP sessions (static API tokens from config are unaffected). This table only governs GitHub sign-in: the account's password login (if fallback is on) and static API tokens keep working, so remove those in `config.json` to cut an account off completely. Every change is audited as `admin.identity.create|update|delete`.
 
 ### Upgrading
 

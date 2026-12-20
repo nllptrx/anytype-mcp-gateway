@@ -439,7 +439,7 @@ function githubUsersSection(github: AdminGithubSection): string {
   return `
     <section class="card" id="github-users" data-csrf="${escapeHtml(github.csrfToken)}">
       <h2>Utenti GitHub</h2>
-      <p class="meta">Ogni login GitHub accede a un solo account Anytype. Disattivare un utente o cambiarne l'account revoca subito le sue sessioni e i suoi token.</p>
+      <p class="meta">Ogni login GitHub accede a un solo account Anytype. Disattivare un utente, cambiarne l'account o rimuoverlo revoca subito le sessioni e i token emessi dell'account collegato. Login con password e token API statici in config non dipendono da questa tabella.</p>
       <p class="flash error" id="gh-error" role="alert" hidden></p>
       <p class="flash ok" id="gh-ok" role="status" hidden></p>
       <form id="gh-add" class="filters gh-add">

@@ -351,7 +351,14 @@ async function handle(
   }
   const identityPath = /^\/admin\/api\/github-identities\/([^/]+)$/.exec(path);
   if (identityPath && (method === "PATCH" || method === "DELETE")) {
-    await handleGithubIdentitiesApi(ctx, decodeURIComponent(identityPath[1] ?? ""));
+    let login: string;
+    try {
+      login = decodeURIComponent(identityPath[1] ?? "");
+    } catch {
+      json(res, 400, { error: "invalid_login" });
+      return;
+    }
+    await handleGithubIdentitiesApi(ctx, login);
     return;
   }
 
@@ -1534,16 +1541,14 @@ async function denyGithubLogin(
 }
 
 function sameOriginRequest(ctx: Ctx): boolean {
-  const allowed = new Set([
-    originFromUrl(ctx.config.publicBaseUrl),
-    ...ctx.config.allowedOrigins.map((origin) => originFromUrl(origin)),
-  ]);
-  const origin = header(ctx.req, "origin");
-  if (origin) {
-    return allowed.has(originFromUrl(origin));
-  }
-  const referer = header(ctx.req, "referer");
-  return Boolean(referer) && allowed.has(originFromUrl(referer ?? ""));
+  const allowed = new Set(
+    [ctx.config.publicBaseUrl, ...ctx.config.allowedOrigins]
+      .map((origin) => originFromUrl(origin))
+      .filter((origin): origin is string => origin !== null && origin !== "null"),
+  );
+  const presented = header(ctx.req, "origin") || header(ctx.req, "referer");
+  const origin = presented ? originFromUrl(presented) : null;
+  return origin !== null && allowed.has(origin);
 }
 
 async function handleGithubIdentitiesApi(ctx: Ctx, login: string | null): Promise<void> {
@@ -1815,7 +1820,11 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function html(res: ServerResponse, status: number, body: string): void {
-  res.writeHead(status, { "content-type": "text/html; charset=utf-8" });
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "content-security-policy": "frame-ancestors 'none'",
+    "x-frame-options": "DENY",
+  });
   res.end(body);
 }
 
