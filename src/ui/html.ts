@@ -421,13 +421,13 @@ function githubUsersSection(github: AdminGithubSection): string {
           <td data-label="Account">
             <select data-field="userId" aria-label="Account mappato per @${login}">${accountOptions(identity.userId)}</select>
           </td>
-          <td data-label="Attivo">
+          <td data-label="Attivo" class="toggle">
             <label class="switch"><input type="checkbox" data-field="enabled"${identity.enabled ? " checked" : ""}${locked ? " disabled" : ""} aria-label="Attivo per @${login}"><span>Attivo</span></label>
           </td>
-          <td data-label="Admin">
+          <td data-label="Admin" class="toggle">
             <label class="switch"><input type="checkbox" data-field="isAdmin"${identity.isAdmin ? " checked" : ""}${locked ? " disabled" : ""} aria-label="Admin per @${login}"><span>Admin</span></label>
           </td>
-          <td data-label="Ultimo accesso">${identity.lastLoginAt ? escapeHtml(iso(identity.lastLoginAt)) : `<span class="meta">mai</span>`}</td>
+          <td data-label="Ultimo accesso" class="nowrap">${identity.lastLoginAt ? `<time datetime="${escapeHtml(iso(identity.lastLoginAt))}">${escapeHtml(`${iso(identity.lastLoginAt).slice(0, 16).replace("T", " ")} UTC`)}</time>` : `<span class="meta">mai</span>`}</td>
           <td class="row-actions">${
             locked
               ? `<span class="meta">Protetto</span>`

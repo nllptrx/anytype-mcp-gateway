@@ -313,7 +313,8 @@ label.switch input { width: 18px; height: 18px; accent-color: var(--accent); mar
 label.switch span { font-size: 0.85rem; }
 .gh-table label.switch span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 .gh-table select { min-width: 12rem; }
-.gh-add label.switch.inline { align-self: center; min-height: 42px; }
+.gh-add label.switch.inline { align-self: end; min-height: 44px; }
+.nowrap { white-space: nowrap; }
 .row-actions { text-align: right; }
 
 @media (max-width: 640px) {
@@ -332,6 +333,8 @@ label.switch span { font-size: 0.85rem; }
     margin-bottom: 4px;
   }
   .gh-table label.switch span { position: static; width: auto; height: auto; clip: auto; }
+  .gh-table td.toggle { display: inline-block; width: auto; margin-right: 24px; }
+  .gh-table td.toggle::before { display: none; }
   .gh-table select { min-width: 0; }
   .row-actions { text-align: left; }
 }
