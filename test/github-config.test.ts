@@ -23,7 +23,7 @@ describe("github config", () => {
   });
 
   it("rejects invalid bootstrap entries", () => {
-    for (const value of ["-bad", "ok:abc", "ok:0", "ok:1:2"]) {
+    for (const value of ["-bad", "ok:abc", "ok:0", "ok:1:2", "one:42,two:42"]) {
       assert.throws(() => parseConfig(base, { ...creds, GITHUB_BOOTSTRAP_ADMINS: value }), /GITHUB_BOOTSTRAP_ADMINS/, value);
     }
   });

@@ -304,11 +304,14 @@ export class Store {
           .run(now, login);
         const pinnedId = bootstrapAdminIds[login];
         if (pinnedId) {
+          const holder = this.getGithubIdentityByGithubId(pinnedId);
+          if (holder && holder.githubLogin !== login) {
+            throw new Error(
+              `GITHUB_BOOTSTRAP_ADMINS pins GitHub id ${pinnedId} to "${login}", but it is already pinned to "${holder.githubLogin}"; remove or fix that identity in the admin UI, or correct the variable`,
+            );
+          }
           this.db
-            .prepare(
-              `UPDATE OR IGNORE github_identities SET github_id = ?, updated_at = ?
-               WHERE github_login = ? AND (github_id IS NULL OR github_id != ?)`,
-            )
+            .prepare(`UPDATE github_identities SET github_id = ?, updated_at = ? WHERE github_login = ? AND github_id IS NOT ?`)
             .run(pinnedId, now, login, pinnedId);
         }
         this.db

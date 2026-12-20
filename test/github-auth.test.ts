@@ -389,6 +389,26 @@ describe("github deliberate enrollment", () => {
     assert.equal(password.status, 200);
   });
 
+  it("fails seeding with a clear error when a pinned id already belongs to another identity", () => {
+    const store = env.gateway.store;
+    store.insertGithubIdentity({ login: "squatter", userId: null, enabled: true, isAdmin: false });
+    const squatter = store.getGithubIdentity("squatter");
+    store.recordGithubLogin(squatter?.id ?? 0, "777");
+    assert.throws(
+      () =>
+        store.seedGithubIdentities({
+          userIds: [],
+          seedUsers: false,
+          bootstrapAdmins: ["octo-admin"],
+          bootstrapAdminIds: { "octo-admin": "777" },
+          isValidLogin: () => true,
+        }),
+      /already pinned to "squatter"/,
+    );
+    assert.equal(store.getGithubIdentity("octo-admin")?.githubId, "900");
+    store.deleteGithubIdentity("squatter");
+  });
+
   it("refuses a bootstrap admin login whose GitHub id does not match the pinned one", async () => {
     const takeover = await githubLogin(env, { id: 901, login: "octo-admin" }, "/admin");
     assert.equal(takeover.callback.status, 403);

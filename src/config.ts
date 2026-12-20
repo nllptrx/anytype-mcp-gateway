@@ -148,6 +148,12 @@ function parseGithub(value: unknown, env: ConfigEnv): GithubConfig | null {
       if (!/^[1-9]\d{0,15}$/.test(rawId.trim())) {
         throw new Error(`GITHUB_BOOTSTRAP_ADMINS entry "${entry.trim()}" has an invalid GitHub numeric id`);
       }
+      const owner = Object.keys(bootstrapAdminIds).find(
+        (other) => other !== login && bootstrapAdminIds[other] === rawId.trim(),
+      );
+      if (owner) {
+        throw new Error(`GITHUB_BOOTSTRAP_ADMINS assigns GitHub id ${rawId.trim()} to both "${owner}" and "${login}"`);
+      }
       bootstrapAdminIds[login] = rawId.trim();
     }
     if (!bootstrapAdmins.includes(login)) {
