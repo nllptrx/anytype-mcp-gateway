@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { hashApiToken, hashPassword, randomToken } from "../src/crypto.js";
+import { hashApiToken, hashPassword, pkceS256, randomToken } from "../src/crypto.js";
 import { parseConfig } from "../src/config.js";
 import { startGateway, type Gateway } from "../src/http/server.js";
 import type { AppConfig } from "../src/types.js";
@@ -63,8 +63,95 @@ export type MockHelper = {
   close: () => Promise<void>;
 };
 
+export type FakeGithubUser = { id: number; login: string };
+
+export type FakeGithub = {
+  url: string;
+  clientId: string;
+  clientSecret: string;
+  /** Simulates the user approving on github.com; returns the code GitHub would send back. */
+  authorize: (user: FakeGithubUser, challenge: string, redirectUri: string) => string;
+  tokenRequests: Array<Record<string, unknown>>;
+  close: () => Promise<void>;
+};
+
+export async function startFakeGithub(): Promise<FakeGithub> {
+  const clientId = "test-client-id";
+  const clientSecret = randomToken();
+  const codes = new Map<string, { user: FakeGithubUser; challenge: string; redirectUri: string }>();
+  const tokens = new Map<string, FakeGithubUser>();
+  const tokenRequests: Array<Record<string, unknown>> = [];
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    void (async () => {
+      const url = new URL(req.url ?? "/", "http://fake-github");
+      const send = (status: number, body: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method === "POST" && url.pathname === "/login/oauth/access_token") {
+        const body = JSON.parse((await readReq(req)).toString("utf8") || "{}") as Record<string, unknown>;
+        tokenRequests.push(body);
+        const grant = codes.get(String(body["code"] ?? ""));
+        codes.delete(String(body["code"] ?? ""));
+        if (
+          body["client_id"] !== clientId ||
+          body["client_secret"] !== clientSecret ||
+          !grant ||
+          grant.redirectUri !== body["redirect_uri"] ||
+          pkceS256(String(body["code_verifier"] ?? "")) !== grant.challenge
+        ) {
+          send(200, { error: "bad_verification_code" });
+          return;
+        }
+        const token = randomToken();
+        tokens.set(token, grant.user);
+        send(200, { access_token: token, token_type: "bearer", scope: "read:user" });
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/user") {
+        const auth = /^Bearer (.+)$/.exec(req.headers.authorization ?? "");
+        const user = auth ? tokens.get(auth[1] ?? "") : undefined;
+        if (!user) {
+          send(401, { message: "Bad credentials" });
+          return;
+        }
+        send(200, { id: user.id, login: user.login, name: "Should Not Be Echoed" });
+        return;
+      }
+      send(404, { message: "Not Found" });
+    })().catch(() => {
+      res.writeHead(500);
+      res.end();
+    });
+  });
+  const l = await listen(server);
+  return {
+    url: l.url,
+    clientId,
+    clientSecret,
+    tokenRequests,
+    authorize: (user, challenge, redirectUri) => {
+      const code = randomToken();
+      codes.set(code, { user, challenge, redirectUri });
+      return code;
+    },
+    close: l.close,
+  };
+}
+
+export type TestEnvOptions = {
+  /** Enable GitHub login against a fake GitHub server. */
+  github?: {
+    bootstrapAdmins?: string;
+    block?: Record<string, unknown>;
+  };
+  /** Reuse an existing data directory (it is still removed on close). */
+  dir?: string;
+};
+
 export type TestEnv = {
   dir: string;
+  github: FakeGithub | null;
   gateway: Gateway;
   url: string;
   config: AppConfig;
@@ -433,8 +520,8 @@ export function startMockHelper(label: string): Promise<MockHelper> {
   });
 }
 
-export async function startTestEnv(): Promise<TestEnv> {
-  const dir = await mkdtemp(join(tmpdir(), "agw-"));
+export async function startTestEnv(opts: TestEnvOptions = {}): Promise<TestEnv> {
+  const dir = opts.dir ?? (await mkdtemp(join(tmpdir(), "agw-")));
   const passwords = {
     alessandro: "alessandro-pass",
     valentina: "valentina-pass",
@@ -454,6 +541,17 @@ export async function startTestEnv(): Promise<TestEnv> {
     startMockHelper("alessandro"),
     startMockHelper("valentina"),
   ]);
+  const github = opts.github ? await startFakeGithub() : null;
+  const configEnv = github
+    ? {
+        GITHUB_CLIENT_ID: github.clientId,
+        GITHUB_CLIENT_SECRET: github.clientSecret,
+        GITHUB_BOOTSTRAP_ADMINS: opts.github?.bootstrapAdmins ?? "",
+        GITHUB_AUTHORIZE_URL: `${github.url}/login/oauth/authorize`,
+        GITHUB_TOKEN_URL: `${github.url}/login/oauth/access_token`,
+        GITHUB_API_BASE_URL: github.url,
+      }
+    : {};
   const config = parseConfig({
     listen: { host: "127.0.0.1", port: 0 },
     publicBaseUrl: "http://127.0.0.1",
@@ -487,11 +585,13 @@ export async function startTestEnv(): Promise<TestEnv> {
         backend: { type: "http", url: mcpA.url },
       },
     },
-  });
+    ...(opts.github?.block ? { github: opts.github.block } : {}),
+  }, configEnv);
   const gateway = await startGateway(config, { host: "127.0.0.1", port: 0 });
   config.publicBaseUrl = gateway.url;
   return {
     dir,
+    github,
     gateway,
     url: gateway.url,
     config,
@@ -503,7 +603,13 @@ export async function startTestEnv(): Promise<TestEnv> {
     helperB,
     close: async () => {
       await gateway.close();
-      await Promise.all([mcpA.close(), mcpB.close(), helperA.close(), helperB.close()]);
+      await Promise.all([
+        mcpA.close(),
+        mcpB.close(),
+        helperA.close(),
+        helperB.close(),
+        github?.close(),
+      ]);
       await rm(dir, { recursive: true, force: true });
     },
   };
@@ -555,4 +661,76 @@ export function cookieFrom(res: Response, name: string): string | null {
     return fallback.split(";")[0] ?? null;
   }
   return null;
+}
+
+export type GithubFlow = {
+  start: Response;
+  callback: Response;
+  state: string;
+  stateCookie: string;
+};
+
+/** Runs /oauth/github/start → fake GitHub approval → /oauth/github/callback. */
+export async function githubLogin(
+  env: TestEnv,
+  user: FakeGithubUser,
+  next = "/",
+  opts: { tamperState?: boolean; dropCookie?: boolean } = {},
+): Promise<GithubFlow> {
+  if (!env.github) {
+    throw new Error("githubLogin requires startTestEnv({ github: {} })");
+  }
+  const start = await fetch(`${env.url}/oauth/github/start?next=${encodeURIComponent(next)}`, {
+    redirect: "manual",
+  });
+  if (start.status !== 302) {
+    throw new Error(`github start failed ${start.status}`);
+  }
+  const location = new URL(start.headers.get("location") ?? "");
+  const state = location.searchParams.get("state") ?? "";
+  const stateCookie = cookieFrom(start, "agw_gh") ?? "";
+  const code = env.github.authorize(
+    user,
+    location.searchParams.get("code_challenge") ?? "",
+    location.searchParams.get("redirect_uri") ?? "",
+  );
+  const callback = await githubCallback(env, {
+    code,
+    state: opts.tamperState ? `${state}x` : state,
+    cookie: opts.dropCookie ? "" : stateCookie,
+  });
+  return { start, callback, state, stateCookie };
+}
+
+export function githubCallback(
+  env: TestEnv,
+  input: { code: string; state: string; cookie: string },
+): Promise<Response> {
+  const q = new URLSearchParams({ code: input.code, state: input.state });
+  return fetch(`${env.url}/oauth/github/callback?${q.toString()}`, {
+    redirect: "manual",
+    headers: input.cookie ? { cookie: input.cookie } : {},
+  });
+}
+
+export function mcpInitialize(env: TestEnv, token: string): Promise<Response> {
+  return fetch(`${env.url}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      accept: "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-03-26",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "test", version: "1" },
+      },
+    }),
+  });
 }

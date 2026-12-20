@@ -71,7 +71,7 @@ npm run dev
 
 - Health: `GET /health` → `{ "status": "ok" }`
 - Login UI: `GET /login`
-- Admin UI: `GET /admin/login` (separate credentials)
+- Admin UI: `GET /admin/login` (separate credentials, or GitHub admins — see [Login with GitHub](#login-with-github-optional))
 - MCP: `POST https://your-host/mcp` with `Authorization: Bearer <access_token>`
 
 Docker:
@@ -141,6 +141,67 @@ Each user maps to an optional `spaceControl` (or `spaceControlUrl` + `spaceContr
 
 Do not publish helper ports. Do not mount Docker sockets. Helpers talk to `anytype` on the private compose network.
 
+## Login with GitHub (optional)
+
+When `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` are set, `/login`, the OAuth consent flow (`/authorize`) and `/admin/login` show **Continua con GitHub**. The password form stays available as a fallback. Without those variables nothing changes: password login only.
+
+### 1. Create the GitHub OAuth App
+
+GitHub → Settings → Developer settings → **OAuth Apps** → New OAuth App:
+
+- Homepage URL: your `publicBaseUrl` (e.g. `https://mcp.example.com`)
+- Authorization callback URL: **`${publicBaseUrl}/oauth/github/callback`** (e.g. `https://mcp.example.com/oauth/github/callback`)
+
+Generate a client secret. The gateway only requests the `read:user` scope, uses state + PKCE (S256), and throws the GitHub access token away right after reading the user id and login.
+
+### 2. Environment variables
+
+| Variable | Purpose |
+| --- | --- |
+| `GITHUB_CLIENT_ID` | OAuth App client id. Required to turn GitHub login on. |
+| `GITHUB_CLIENT_SECRET` | OAuth App client secret. Required. Never logged. |
+| `GITHUB_BOOTSTRAP_ADMINS` | Comma-separated GitHub logins (e.g. `nllptrx`) that are always admins. They are re-asserted at every boot and cannot be disabled, demoted or removed from the UI. Write `login:id` (e.g. `nllptrx:1234567`, id from `https://api.github.com/users/<login>`) to pin the GitHub numeric id up front instead of on first login. |
+| `GITHUB_AUTHORIZE_URL`, `GITHUB_TOKEN_URL`, `GITHUB_API_BASE_URL` | Optional overrides of the GitHub endpoints (tests use a local fake). |
+
+Optional `config.json` block:
+
+```json
+"github": { "enabled": true, "allowPasswordFallback": true, "seedUsers": true }
+```
+
+- `enabled: false` turns GitHub login off even if the variables are set.
+- `allowPasswordFallback: false` hides the password forms and makes `POST /login`, `/auth/login` and `/admin/login` return `403`. Static API tokens keep working. It requires at least one `GITHUB_BOOTSTRAP_ADMINS` entry, so an administrator can always sign in.
+- `seedUsers: false` skips the automatic mapping of `config.users` keys described below: only bootstrap admins are created, and every other GitHub login is enrolled deliberately from the admin UI.
+- With GitHub on, `users.<id>.passwordHash` becomes optional (GitHub-only accounts).
+
+### 3. Who can sign in
+
+The SQLite table `github_identities` maps **one GitHub login to one account** (a key of `config.users`):
+
+- At boot every key of `config.users` is offered once as a GitHub login mapped to itself (`nllptrx` → `nllptrx`, `vntcpt` → `vntcpt`). Later admin edits, deletes included, are never undone. **This trusts that each key is the GitHub login of that person**: whoever owns that GitHub username and signs in first gets the account. If that is not guaranteed, set `seedUsers: false` and enroll logins from the admin UI instead.
+- The first successful login pins the GitHub numeric id. A different GitHub account that later takes over the same login (rename) is refused.
+- Unknown, disabled or unmapped logins see one generic “Accesso non consentito” page; the attempt is audited as `auth.github.denied`. State/PKCE failures are audited as `auth.github.failed`.
+- `/admin` via GitHub requires an enabled identity with the admin flag. The config `admin` password login keeps working.
+
+A completed GitHub login creates the same session as the password login (`login` session + `agw_access` cookie, or an `admin_sessions` row) and continues where the user started: the dashboard, the consent page of the pending `/authorize` request, or `/admin`.
+
+### 4. Admin UI: Utenti GitHub
+
+`/admin` shows a **Utenti GitHub** section (table, add form, inline toggles, remove with confirmation). JSON API, admin session required:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /admin/api/github-identities` | List identities, available accounts (with `displayName`) and bootstrap admins. |
+| `POST /admin/api/github-identities` | `{ login, userId?, isAdmin?, enabled? }` |
+| `PATCH /admin/api/github-identities/:login` | `{ userId?, isAdmin?, enabled? }` (`userId: null` = admin-only identity) |
+| `DELETE /admin/api/github-identities/:login` | Remove an identity. |
+
+Mutations need a same-origin `Origin`/`Referer` (`publicBaseUrl` or `allowedOrigins`) and the `X-CSRF-Token` shown on the admin page. The last enabled GitHub admin and bootstrap admins cannot be removed or disabled. Disabling an identity, changing its account or removing it revokes that account's interactive sessions, access/refresh tokens and MCP sessions (static API tokens from config are unaffected). This table only governs GitHub sign-in: the account's password login (if fallback is on) and static API tokens keep working, so remove those in `config.json` to cut an account off completely. Every change is audited as `admin.identity.create|update|delete`.
+
+### Upgrading
+
+The migration only adds the tables `github_identities` and `github_seeded_logins` (`CREATE TABLE IF NOT EXISTS`, run at every boot). Existing sessions, access/refresh tokens, MCP sessions, OAuth clients and codes, profiles and Anytype accounts keep working.
+
 ## Admin event log
 
 `admin.username` / `admin.passwordHash` are **not** MCP users.
@@ -149,7 +210,7 @@ Do not publish helper ports. Do not mount Docker sockets. Helpers talk to `anyty
 - `GET /admin` HTML table
 - `GET /admin/api/events?user=&from=&to=&type=`
 
-Events include `auth.login`, `auth.refresh`, `auth.logout`, `mcp.connect`, `mcp.request`, `tools/call`, `spaces.join`, `spaces.leave` with actor, timestamp, read/write class, tool name, `space_id` when present, status, latency. Passwords, Bearer tokens, refresh tokens, Anytype API keys, and invite keys are never logged.
+Events include `auth.login`, `auth.refresh`, `auth.logout`, `auth.github.denied`, `auth.github.failed`, `admin.identity.*`, `mcp.connect`, `mcp.request`, `tools/call`, `spaces.join`, `spaces.leave` with actor, timestamp, read/write class, tool name, `space_id` when present, status, latency. Passwords, Bearer tokens, refresh tokens, Anytype API keys, and invite keys are never logged.
 
 Unauthenticated `/admin` → `302` to `/admin/login`. `/admin/api/events` → `401`. Regular MCP users cannot sign in as admin.
 

@@ -4,6 +4,7 @@ import { DEFAULT_MAX_UPLOAD_BYTES } from "../config.js";
 import { hashedPublicPath } from "../http/static.js";
 import { DEFAULT_BOT_ICON_PATH } from "../profiles/bot.js";
 import { escapeHtml, formatByteSize, iso } from "../util.js";
+import type { SerializedIdentity } from "../admin/github-identities.js";
 import type { AuthSession, BotProfile, EventRecord, SpaceInfo } from "../types.js";
 
 const PUBLIC_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "public");
@@ -75,14 +76,46 @@ export function layout(input: {
 </html>`;
 }
 
-export function loginPage(opts: {
+const GITHUB_MARK = `<svg class="gh-mark" viewBox="0 0 16 16" width="20" height="20" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>`;
+
+export type LoginPageOptions = {
   action: string;
   error?: string;
   hint?: string;
   next?: string;
   admin?: boolean;
-}): string {
+  /** "Continue with GitHub" entry point; omitted when GitHub is not configured. */
+  github?: { href: string };
+  /** Show the username/password form (defaults to true). */
+  passwordForm?: boolean;
+};
+
+export function loginPage(opts: LoginPageOptions): string {
   const title = opts.admin ? "Admin sign in" : "Sign in";
+  const showPassword = opts.passwordForm !== false;
+  const passwordForm = `
+      <form method="post" action="${escapeHtml(opts.action)}" class="card form">
+        ${opts.next ? `<input type="hidden" name="next" value="${escapeHtml(opts.next)}">` : ""}
+        <label>Username
+          <input name="username" autocomplete="username" required${opts.github ? "" : " autofocus"}>
+        </label>
+        <label>Password
+          <input name="password" type="password" autocomplete="${opts.admin ? "current-password" : "current-password"}" required>
+        </label>
+        <button type="submit">Continue</button>
+      </form>`;
+  const github = opts.github
+    ? `
+      <div class="card sso">
+        <a class="button github" href="${escapeHtml(opts.github.href)}">${GITHUB_MARK}<span>Continua con GitHub</span></a>
+        <p class="meta">${
+          opts.admin
+            ? "Accesso riservato agli utenti GitHub con ruolo admin."
+            : "Accedi con il tuo account GitHub abilitato dall'amministratore."
+        }</p>
+      </div>
+      ${showPassword ? `<p class="divider"><span>oppure con password</span></p>` : ""}`
+    : "";
   return layout({
     title: `${title} · MCP Gateway`,
     heading: title,
@@ -97,16 +130,25 @@ export function loginPage(opts: {
       }</p>
       ${opts.error ? `<p class="flash error">${escapeHtml(opts.error)}</p>` : ""}
       ${opts.hint ? `<p class="flash">${escapeHtml(opts.hint)}</p>` : ""}
-      <form method="post" action="${escapeHtml(opts.action)}" class="card form">
-        ${opts.next ? `<input type="hidden" name="next" value="${escapeHtml(opts.next)}">` : ""}
-        <label>Username
-          <input name="username" autocomplete="username" required autofocus>
-        </label>
-        <label>Password
-          <input name="password" type="password" autocomplete="${opts.admin ? "current-password" : "current-password"}" required>
-        </label>
-        <button type="submit">Continue</button>
-      </form>
+      ${github}${showPassword ? passwordForm : ""}
+    `,
+  });
+}
+
+export function githubDeniedPage(opts: { retryHref: string; failed?: boolean }): string {
+  const heading = opts.failed ? "Accesso non riuscito" : "Accesso non consentito";
+  return layout({
+    title: `${heading} · MCP Gateway`,
+    heading,
+    body: `
+      <section class="card">
+        <p>${
+          opts.failed
+            ? "La richiesta di accesso con GitHub è scaduta o non è valida. Riprova dall'inizio."
+            : "Questo account GitHub non è abilitato ad accedere a questo gateway. Se pensi sia un errore, contatta l'amministratore."
+        }</p>
+        <p><a class="button ghost" href="${escapeHtml(opts.retryHref)}">Torna all'accesso</a></p>
+      </section>
     `,
   });
 }
@@ -350,10 +392,152 @@ export function authorizePage(input: {
   });
 }
 
+export type AdminGithubSection = {
+  identities: SerializedIdentity[];
+  accounts: Array<{ id: string; displayName: string }>;
+  csrfToken: string;
+};
+
+function githubUsersSection(github: AdminGithubSection): string {
+  const accountOptions = (selected: string | null) =>
+    [
+      `<option value=""${selected === null ? " selected" : ""}>Nessun account (solo admin)</option>`,
+      ...github.accounts.map(
+        (a) =>
+          `<option value="${escapeHtml(a.id)}"${selected === a.id ? " selected" : ""}>${escapeHtml(a.displayName)} (${escapeHtml(a.id)})</option>`,
+      ),
+    ].join("");
+  const rows = github.identities
+    .map((identity) => {
+      const login = escapeHtml(identity.login);
+      const locked = identity.bootstrap;
+      return `
+        <tr data-login="${login}">
+          <td data-label="Utente GitHub">
+            <span class="gh-login">@${login}</span>
+            ${identity.bootstrap ? `<span class="badge">bootstrap</span>` : ""}
+            ${identity.githubIdPinned ? "" : `<span class="badge muted" title="L'ID GitHub verrà fissato al primo accesso">non ancora verificato</span>`}
+          </td>
+          <td data-label="Account">
+            <select data-field="userId" aria-label="Account mappato per @${login}">${accountOptions(identity.userId)}</select>
+          </td>
+          <td data-label="Attivo" class="toggle">
+            <label class="switch"><input type="checkbox" data-field="enabled"${identity.enabled ? " checked" : ""}${locked ? " disabled" : ""} aria-label="Attivo per @${login}"><span>Attivo</span></label>
+          </td>
+          <td data-label="Admin" class="toggle">
+            <label class="switch"><input type="checkbox" data-field="isAdmin"${identity.isAdmin ? " checked" : ""}${locked ? " disabled" : ""} aria-label="Admin per @${login}"><span>Admin</span></label>
+          </td>
+          <td data-label="Ultimo accesso" class="nowrap">${identity.lastLoginAt ? `<time datetime="${escapeHtml(iso(identity.lastLoginAt))}">${escapeHtml(`${iso(identity.lastLoginAt).slice(0, 16).replace("T", " ")} UTC`)}</time>` : `<span class="meta">mai</span>`}</td>
+          <td class="row-actions">${
+            locked
+              ? `<span class="meta">Protetto</span>`
+              : `<button type="button" class="ghost danger" data-action="delete">Rimuovi</button>`
+          }</td>
+        </tr>`;
+    })
+    .join("");
+  return `
+    <section class="card" id="github-users" data-csrf="${escapeHtml(github.csrfToken)}">
+      <h2>Utenti GitHub</h2>
+      <p class="meta">Ogni login GitHub accede a un solo account Anytype. Disattivare un utente, cambiarne l'account o rimuoverlo revoca subito le sessioni e i token emessi dell'account collegato. Login con password e token API statici in config non dipendono da questa tabella.</p>
+      <p class="flash error" id="gh-error" role="alert" hidden></p>
+      <p class="flash ok" id="gh-ok" role="status" hidden></p>
+      <form id="gh-add" class="filters gh-add">
+        <label>Login GitHub
+          <input name="login" required pattern="[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}" autocomplete="off" spellcheck="false" placeholder="es. octocat">
+        </label>
+        <label>Account
+          <select name="userId">${accountOptions(null)}</select>
+        </label>
+        <label class="switch inline"><input type="checkbox" name="isAdmin"><span>Admin</span></label>
+        <button type="submit">Aggiungi</button>
+      </form>
+      <div class="table-wrap">
+        <table class="gh-table">
+          <thead>
+            <tr><th>Utente GitHub</th><th>Account</th><th>Attivo</th><th>Admin</th><th>Ultimo accesso</th><th></th></tr>
+          </thead>
+          <tbody>${rows || `<tr><td colspan="6">Nessun utente GitHub</td></tr>`}</tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+const GITHUB_USERS_SCRIPT = `
+  (() => {
+    const root = document.getElementById("github-users");
+    if (!root) return;
+    const csrf = root.getAttribute("data-csrf") || "";
+    const errorBox = document.getElementById("gh-error");
+    const okBox = document.getElementById("gh-ok");
+    const show = (box, text) => {
+      errorBox.hidden = true; okBox.hidden = true;
+      if (!text) return;
+      box.textContent = text; box.hidden = false;
+    };
+    const call = async (method, path, body) => {
+      const res = await fetch("/admin/api/github-identities" + path, {
+        method,
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", accept: "application/json", "x-csrf-token": csrf },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error_description || "Operazione non riuscita (" + res.status + ").");
+      return data;
+    };
+    const done = (message) => { sessionStorage.setItem("gh-flash", message); location.reload(); };
+    const flash = sessionStorage.getItem("gh-flash");
+    if (flash) { sessionStorage.removeItem("gh-flash"); show(okBox, flash); }
+    document.getElementById("gh-add").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      try {
+        await call("POST", "", {
+          login: form.login.value.trim(),
+          userId: form.userId.value || null,
+          isAdmin: form.isAdmin.checked,
+          enabled: true,
+        });
+        done("Utente GitHub aggiunto.");
+      } catch (err) { show(errorBox, err.message); }
+    });
+    root.querySelectorAll("tr[data-login]").forEach((row) => {
+      const login = row.getAttribute("data-login");
+      const path = "/" + encodeURIComponent(login);
+      row.querySelectorAll("[data-field]").forEach((input) => {
+        input.addEventListener("change", async () => {
+          const field = input.getAttribute("data-field");
+          const value = input.type === "checkbox" ? input.checked : (input.value || null);
+          const risky = (field === "enabled" && value === false) || field === "userId";
+          if (risky && !confirm("Le sessioni attive dell'account attuale di @" + login + " verranno revocate. Continuare?")) {
+            location.reload();
+            return;
+          }
+          try {
+            const data = await call("PATCH", path, { [field]: value });
+            done("Utente @" + login + " aggiornato" + (data.revokedSessions ? ": " + data.revokedSessions + " sessioni revocate." : "."));
+          } catch (err) { show(errorBox, err.message); setTimeout(() => location.reload(), 2500); }
+        });
+      });
+      const del = row.querySelector("[data-action=delete]");
+      if (del) del.addEventListener("click", async () => {
+        if (!confirm("Rimuovere @" + login + "? Le sue sessioni attive verranno revocate.")) return;
+        try {
+          await call("DELETE", path);
+          done("Utente @" + login + " rimosso.");
+        } catch (err) { show(errorBox, err.message); }
+      });
+    });
+  })();
+`;
+
 export function adminEventsPage(input: {
   events: EventRecord[];
   users: string[];
   filter: { user?: string; from?: string; to?: string; type?: string };
+  admin?: string;
+  github?: AdminGithubSection;
 }): string {
   const rows = input.events
     .map(
@@ -381,7 +565,7 @@ export function adminEventsPage(input: {
   return layout({
     title: "Admin · MCP Gateway",
     heading: "Event log",
-    user: "admin",
+    user: input.admin ?? "admin",
     body: `
       <section class="card">
         <form method="get" action="/admin" class="filters">
@@ -411,10 +595,12 @@ export function adminEventsPage(input: {
           </table>
         </div>
       </section>
+      ${input.github ? githubUsersSection(input.github) : ""}
       <form method="post" action="/admin/logout">
         <button class="ghost" type="submit">Admin log out</button>
       </form>
     `,
+    scripts: input.github ? GITHUB_USERS_SCRIPT : undefined,
   });
 }
 

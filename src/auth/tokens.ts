@@ -18,7 +18,7 @@ export async function authenticateUserPassword(
   password: string,
 ): Promise<boolean> {
   const user = config.users[username];
-  if (!user) {
+  if (!user || !user.passwordHash) {
     await verifyPassword(password, DUMMY_HASH);
     return false;
   }
